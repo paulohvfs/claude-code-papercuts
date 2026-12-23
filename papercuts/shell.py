@@ -4,12 +4,13 @@ parse() raises ValueError on anything it is not sure about, and every caller the
 """
 import re
 
-SEPARATORS = ("&&", "||", ";;", ";&", "|&", ";", "|", "&", "\n")
+SEPARATORS = ("&&", "||", ";;&", ";;", ";&", "|&", ";", "|", "&", "\n")
 REDIRECTS = ("&>>", "&>", "<<<", "<<-", "<<", "<>", "<&", ">>", ">&", ">|", "<", ">")
 OPENERS = {"{", "if", "then", "elif", "else", "while", "until", "do"}   # a command follows on the same line
 CLOSERS = {"}", "fi", "done"}
 LOOPS = {"for", "select"}   # the words up to `do` are a list, not a command
-UNSUPPORTED = {"case", "function", "coproc"}
+BRANCH_ENDS = {";;&", ";;", ";&"}   # inside `case`
+UNSUPPORTED = {"coproc"}
 SUBSTITUTIONS = ("$(", "<(", ">(")
 ORDINARY = re.compile(r"[^\s\\'\"`$;&|<>()#]+")   # a run of characters that mean nothing to the shell on their own
 
@@ -39,7 +40,8 @@ class Command:
 class Line:
     def __init__(self):
         self.commands = []
-        self.control = False   # has a loop, a condition or a { group }
+        self.control = False   # has a loop, a condition, a function or a { group }
+        self.functions = set()   # the names defined in it
 
 
 def parse(text):
@@ -58,10 +60,11 @@ class Reader:
         self.inner = inner
         depth, word, pending = 0, None, []
         command, redirect, test, listing = Command(0), None, False, False
+        head, cases = None, 0   # head: the keyword whose own words come next. cases: how many are open
         text = self.text
 
         def end_word():
-            nonlocal word, redirect, test, listing, command
+            nonlocal word, redirect, test, listing, command, head, cases
             if word is None:
                 return
             done, word = word, None
@@ -71,6 +74,10 @@ class Reader:
                     pending.append(done)
                 redirect = None
                 return
+            if head == "function":
+                line.functions.add(done.text)
+                head = None
+                return
             if not command.words and done.raw == done.bare and not test:
                 if done.raw in UNSUPPORTED:
                     raise ValueError("unsupported: " + done.raw)
@@ -78,7 +85,15 @@ class Reader:
                     line.control = True
                     listing = done.raw in LOOPS
                     return
-                if done.raw == "!":
+                if done.raw in ("case", "function"):
+                    line.control, head = True, done.raw
+                    return
+                if done.raw == "esac":
+                    if not cases:
+                        raise ValueError("unexpected esac")
+                    cases -= 1
+                    return
+                if done.raw in ("!", "time"):
                     return
                 if done.raw == "[[":
                     test = True
@@ -101,7 +116,10 @@ class Reader:
 
         while self.pos < len(text):
             char = text[self.pos]
-            if text.startswith("\\\n", self.pos):
+            if head == "case":
+                self.case_head()
+                head, cases = None, cases + 1
+            elif text.startswith("\\\n", self.pos):
                 self.pos += 2
             elif char in " \t":
                 end_word()
@@ -132,6 +150,10 @@ class Reader:
                     self.pos += 1
                     self.until(")")
                     word.add(text[start:self.pos])
+                elif self.defines(word, command):
+                    line.functions.add((word or command.words[0]).text)
+                    line.control, word, command.words = True, None, []
+                    self.pos = text.index(")", self.pos) + 1
                 elif word is None and not command.words and not command.redirects:
                     if text.startswith("((", self.pos):
                         raise ValueError("unsupported: ((")
@@ -155,17 +177,61 @@ class Reader:
                     for delimiter in pending:
                         self.heredoc(delimiter)
                     del pending[:]
+                elif separator in BRANCH_ENDS:
+                    if not cases or pending:
+                        raise ValueError("unexpected " + separator)
+                    self.pattern()
             else:
                 word = word or Word()
                 run = ORDINARY.match(text, self.pos)
                 word.add(run.group() if run else char)
                 self.pos += len(run.group()) if run else 1
         end_command("")
-        if depth or pending or test:
+        if depth or pending or test or head or cases:
             raise ValueError("unterminated command")
         for script in inner:
             line.commands += nested_commands(script)
         return line
+
+    def defines(self, word, command):
+        """Whether the ( here is the one of `name()` or `name ()`, which defines a function."""
+        words = command.words + [word] * (word is not None)
+        return (len(words) == 1 and words[0].raw == words[0].bare and not command.redirects
+                and re.compile(r"\([ \t]*\)").match(self.text, self.pos))
+
+    def case_head(self):
+        """Move past `WORD in PATTERN)`, to the first command."""
+        self.blank()
+        self.skim(" \t\n", ";&|<>()")
+        self.blank()
+        if not re.compile(r"in\s").match(self.text, self.pos):
+            raise ValueError("case without in")
+        self.pos += 2
+        self.pattern()
+
+    def pattern(self):
+        """Move past `PATTERN)`, or stop at `esac`."""
+        self.blank()
+        if re.compile(r"esac(?![^\s;&|<>)])").match(self.text, self.pos):
+            return
+        self.pos += self.text.startswith("(", self.pos)
+        self.skim(")", "\n;&<>(")
+        self.pos += 1
+
+    def blank(self):
+        self.pos = re.compile(r"(?:\s|\\\n|#.*)*").match(self.text, self.pos).end()
+
+    def skim(self, stop, refused):
+        """Move to the first of the characters in stop, keeping the commands of the substitutions on the way."""
+        while self.pos < len(self.text) and self.text[self.pos] not in stop:
+            if self.starts(*SUBSTITUTIONS) or self.text[self.pos] in "'\"`\\$":
+                self.part(Word())
+            elif self.text[self.pos] in refused:
+                raise ValueError("unexpected " + self.text[self.pos])
+            else:
+                self.pos += 1
+        if self.pos >= len(self.text):
+            raise ValueError("unterminated case")
 
     def part(self, word):
         """One quoted, escaped or expanded part of a word."""

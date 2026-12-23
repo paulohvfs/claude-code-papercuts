@@ -1,7 +1,7 @@
 {
   "name": "papercuts",
   "displayName": "Papercuts",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Hooks for small Claude Code failures that cost a wrong diagnosis: excluded commands that stay in the sandbox, worktree sessions locked by a cd, and empty files a killed sandbox leaves behind.",
   "author": { "name": "Paulo Henrique Verissimo" },
   "homepage": "https://github.com/paulohvfs/claude-code-papercuts",

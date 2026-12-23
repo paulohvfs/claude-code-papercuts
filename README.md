@@ -59,7 +59,8 @@ For some calls there is no other form: a command that only reads stdin, or git i
 says so.
 
 The call is not blocked, because many of them work inside the sandbox. If yours never do, set `exclusion_hint` to
-`refuse` and the call is stopped before it runs, with the same note.
+`refuse` and the call is stopped before it runs, with the same note. Two kinds still run: `command docker ps`, which is how
+to ask for the sandbox on purpose, and a program written with its path, which may be another one with the same name.
 
 It also warns when an excluded command uses `$TMPDIR`, which outside the sandbox is a different folder from the one
 sandboxed commands write to.
@@ -105,8 +106,8 @@ Set them with `/plugin`, or on install with `--config exclusion_hint=refuse`.
   ([#113778](https://github.com/anthropics/claude-code/issues/113778)), so the plugin reads the settings files. It does not
   see `claude --settings`, a macOS configuration profile or settings from an admin console. If one of those turns the sandbox
   off or on, the note about failure 1 can be missing or wrong: set `exclusion_hint` to `off` there.
-- When it is not sure how a command line reads, it says nothing. `case`, functions and a command name that comes from a
-  variable are among those.
+- When it is not sure how a command line reads, it says nothing. A command name from a variable that the call itself does
+  not set is one of those.
 - Each Bash call starts two short Python processes: 40 to 100 ms in total, depending on the machine and its Python.
 - The cleanup sees the sessions and sandboxes that `/proc` shows to your user. If the same project is open both in a container
   and outside it, or by two users, set `leftover_cleanup` to `false`.
@@ -117,7 +118,7 @@ Set them with `/plugin`, or on install with `--config exclusion_hint=refuse`.
 ## Measuring again
 
 The rules come from running Claude Code, not from its documentation. `measure/fake_api.py` stands in for the API and makes
-Claude Code run an exact list of commands: no model, no key, no cost. The tables in `measure/results` say, for about 550
+Claude Code run an exact list of commands: no model, no key, no cost. The tables in `measure/results` say, for about 580
 ways of writing a command, whether it ran inside or outside the sandbox, and the unit tests hold the hook to them.
 
 ```

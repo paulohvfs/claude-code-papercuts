@@ -136,12 +136,15 @@ def refuse(claude):
     """exclusion_hint=refuse stops the call before it runs"""
     project = Installed(claude, {"exclusion_hint": "refuse"})
     try:
-        rows = project.play([bash("touch ran; fetch a"), bash("ls ran"), bash("fetch a"), bash("echo plain > out.txt")])
+        rows = project.play([bash("touch ran; fetch a"), bash("ls ran"), bash("fetch a"), bash("echo plain > out.txt"),
+                             bash("touch asked; command fetch a"), bash("ls asked")])
         return rows, [
             ("the call is refused", rows[0][2] and "would run inside" in rows[0][1]),
             ("and did not run", rows[1][2]),
             ("the plain form goes through", "fetched a" in rows[2][1]),
-            ("a call without excluded commands goes through", not rows[3][2])]
+            ("a call without excluded commands goes through", not rows[3][2]),
+            ("`command` keeps the call in the sandbox, and it is not refused",
+             rows[4][2] and "ran inside the sandbox" in rows[4][1] and not rows[5][2])]
     finally:
         project.remove()
 

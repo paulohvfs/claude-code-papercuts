@@ -11,8 +11,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Shapes that stay in the sandbox and that the hook says nothing about: a command name that comes from a variable, a brace
 # that is not an expansion, and syntax the reader does not take on. Silence is the safe side, so they are listed only to
 # notice a change.
-SILENT = {'"$PROBE_BIN" a', "$PROBE_BIN a", "P=probe; $P a", "time -p probe a", "stdbuf -o L probe a", "probe a \\",
-          "case x in x) probe a;; esac", "f() { probe a; }; f", "((1)) && probe a",
+SILENT = {'"$PROBE_BIN" a', "$PROBE_BIN a", "time -p probe a", "stdbuf -o L probe a", "probe a \\",
+          "time -p (probe a)", "((1)) && probe a",
           "probe {a,b", "probe {a..b", "probe {a,b\\}", "probe {a\\,b}", 'probe {"a,b"}', 'probe {"a"}', "probe {'a'}",
           'probe a{"b"', "probe {${HOME:-a,b}}"}
 
@@ -66,10 +66,13 @@ class ReasonsTest(unittest.TestCase):
             "sudo probe a": ("wrapper", "sudo"),
             "bash -lc 'probe a'": ("wrapper", "bash -c"),
             "/usr/bin/probe a": ("path", "/usr/bin/probe"),
+            "P=probe; $P a": ("expansion", "$P"),
+            'P=/x/probe Q=1\n"${P}" a': ("path", "/x/probe"),
             "probe {a,b}": ("braces", "{a,b}"),
             "probe -t =name": ("equals", "=name"),
             "x=$(probe a)": ("substitution", ""),
             'git commit -m "use `x`"': ("substitution", ""),
+            "for i in 1 2; do s=$(probe a); case $s in ok|no) break;; esac; sleep 9; done": ("substitution", ""),
         }.items():
             with self.subTest(text=text):
                 self.assertIn(reason, analyse(text)[0].reasons)
@@ -115,14 +118,51 @@ class ReasonsTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(analyse(text), (None, False))
 
+    def test_a_lookup_does_not_run_the_command(self):
+        for text in ("command -v probe", "command -V probe >/dev/null", "command -pv probe | head", "x=$(command -v probe)",
+                     "type probe | head"):
+            with self.subTest(text=text):
+                self.assertEqual(analyse(text), (None, False))
+        self.assertEqual(analyse("command -v probe && probe a")[0].reasons, {("other", "command"): True})
+
+    def test_a_loop_a_case_or_a_function_is_read_to_the_end(self):
+        for text in ("case x in x) probe a;; esac", "case x in (x) probe a;; esac", "case x in esac; probe a",
+                     "case $x in\n  # one\n  a|b) ls ;;\n  'c d' | *\")\"*) probe a\n  ;;\nesac",
+                     "case x in a) ls;& b) ls;;& c) probe a; esac", "case x in x) case y in y) ls;; esac;; z) probe a;; esac",
+                     "(case x in x) ls;; esac); probe a", "f() { probe a; }", "f () { probe a; }; f", "f() ( probe a ); f",
+                     "function f { probe a; }", "function f() { probe a; }", "f()\n{\n  probe a\n}", "f() { ls; }; probe a",
+                     "time (probe a)", "time { probe a; }", "! (probe a)"):
+            with self.subTest(text=text):
+                self.assertEqual(list(key for key, _ in analyse(text)[0].reasons if key != "other"), ["group"])
+
+    def test_a_variable_is_read_only_when_its_value_is_known(self):
+        for text in ("$P a", "P=$(ls); $P a | b", "P='probe x'; $P a", "P=probe; P=ls; $P a", "P=probe; ls $P a", "P=probe $P a",
+                     "P=probe; '$P' a", "P=probe; $PX a"):
+            self.assertEqual(analyse(text), (None, False), text)
+
+    def test_a_function_with_the_name_of_the_command_is_not_the_command(self):
+        for text in ("probe() { echo a; }; probe a", "function probe { echo a; }; probe a; x=$(probe b)"):
+            self.assertEqual(analyse(text), (None, False), text)
+
     def test_what_it_cannot_read_is_left_alone(self):
         for text in ("probe 'a", 'probe "a', "probe $(a", "probe a |& (", "probe a )", "cat <<EOF\nprobe a", "probe `a",
-                     "case x in x) probe a | b;; esac", "probe ${a", "probe a >"):
+                     "probe ${a", "probe a >", "case x in x) probe a | b", "case x in x) probe a | b;;", "case x; probe a | b",
+                     "case x in @(x|y)) probe a | b;; esac", "probe a | b;; ls", "probe a | b; esac",
+                     "x=$(case x in x) probe a;; esac)", "case x in x) cat <<E;;\nE\nesac; probe a | b"):
             with self.subTest(text=text):
                 self.assertEqual(analyse(text), (None, False))
 
     def test_the_line_after_a_heredoc_is_a_command(self):
         self.assertIn(("other", "cat"), analyse("cat > f <<EOF\nx\nEOF\nprobe a")[0].reasons)
+
+    def test_a_call_is_refused_only_when_it_is_surely_about_the_excluded_command(self):
+        """`command X` is a way to ask for the sandbox, and a path may be another program with the same name"""
+        for text, refused in {"probe a | head": True, "sudo probe a": True, "command probe a": False,
+                              "cd x && command probe a > y": False, "./bin/probe a": False, "../x/bin/probe a | head": False,
+                              "command probe a; probe b": True, "./bin/probe a && probe b": True}.items():
+            with self.subTest(text=text):
+                self.assertEqual(analyse(text)[0].certain, refused)
+        self.assertIn("put `command` in front", exclusions.refuse(analyse("git -C x log")[0]))
 
     def test_no_entries(self):
         self.assertEqual(exclusions.analyse("probe a | b", []), (None, False))

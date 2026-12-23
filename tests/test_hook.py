@@ -73,6 +73,9 @@ class HookTest(unittest.TestCase):
         self.assertEqual(answer["permissionDecision"], "deny")
         self.assertEqual(self.run_hook("PreToolUse", 'docker cp "$TMPDIR/x" a:/', options=refuse)["permissionDecision"], "deny")
         self.assertIsNone(self.run_hook("PreToolUse", "docker ps", options=refuse))
+        for text in ("command docker ps", "./bin/docker ps", "command -v docker"):
+            self.assertIsNone(self.run_hook("PreToolUse", text, options=refuse), text)
+        self.assertIn("through `command`", self.failed("command docker ps", options=refuse)["additionalContext"])
         self.assertIsNone(self.run_hook("PreToolUse", "docker ps | head", options=refuse,
                                         tool_input={"dangerouslyDisableSandbox": True}))
 

@@ -27,7 +27,7 @@ def before(event, settings, text):
     if option("exclusion_hint", "explain") != "refuse" or event["tool_input"].get("dangerouslyDisableSandbox"):
         return
     finding, tmpdir = exclusions.analyse(text, settings().excluded_commands())
-    if finding:
+    if finding and finding.certain:
         deny(exclusions.refuse(finding, bool(event.get("agent_id"))))
     elif tmpdir:
         deny(exclusions.tmpdir_note(sandbox_tmpdir()))
