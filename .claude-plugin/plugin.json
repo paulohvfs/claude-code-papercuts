@@ -1,0 +1,32 @@
+{
+  "name": "papercuts",
+  "displayName": "Papercuts",
+  "version": "0.1.0",
+  "description": "Hooks for small Claude Code failures that cost a wrong diagnosis: excluded commands that stay in the sandbox, worktree sessions locked by a cd, and empty files a killed sandbox leaves behind.",
+  "author": { "name": "Paulo Henrique Verissimo" },
+  "homepage": "https://github.com/paulohvfs/claude-code-papercuts",
+  "repository": "https://github.com/paulohvfs/claude-code-papercuts",
+  "license": "MIT",
+  "keywords": ["sandbox", "worktree", "hooks", "bubblewrap"],
+  "userConfig": {
+    "exclusion_hint": {
+      "type": "string",
+      "title": "Excluded commands that stay in the sandbox",
+      "description": "explain: say why, after the call fails. refuse: also stop the call before it runs. off: do nothing.",
+      "options": ["explain", "refuse", "off"],
+      "default": "explain"
+    },
+    "worktree_guard": {
+      "type": "boolean",
+      "title": "Worktree sessions",
+      "description": "Refuse a cd that would lock a worktree session, and say how to unlock one that is locked.",
+      "default": true
+    },
+    "leftover_cleanup": {
+      "type": "boolean",
+      "title": "Sandbox leftovers (Linux)",
+      "description": "When a session starts, remove the empty read-only files that a killed session's sandbox left in the project.",
+      "default": true
+    }
+  }
+}

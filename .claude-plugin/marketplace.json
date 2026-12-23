@@ -1,0 +1,12 @@
+{
+  "name": "claude-code-papercuts",
+  "description": "Hooks for small Claude Code failures that cost a wrong diagnosis.",
+  "owner": { "name": "Paulo Henrique Verissimo" },
+  "plugins": [
+    {
+      "name": "papercuts",
+      "source": "./",
+      "description": "Hooks for small Claude Code failures that cost a wrong diagnosis: sandbox exclusions, worktree locks and sandbox leftovers."
+    }
+  ]
+}
