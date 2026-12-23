@@ -197,6 +197,8 @@ def environment(base, project, home, probe, url, log):
     env.update(ANTHROPIC_BASE_URL=url, ANTHROPIC_API_KEY="not-a-key", CLAUDE_CONFIG_DIR=home, PROBE_BIN=probe,
                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1", PROBE_LOG=log,
                PATH=os.path.dirname(probe) + os.pathsep + os.environ["PATH"])
+    if sys.platform == "darwin":
+        env["SHELL"] = "/bin/zsh"   # what the table was measured with; Claude Code refuses some shapes in macOS's bash 3.2
     if os.path.exists("/proc/self/ns/mnt"):
         env["PROBE_HOST_NS"] = os.readlink("/proc/self/ns/mnt")
     return env
