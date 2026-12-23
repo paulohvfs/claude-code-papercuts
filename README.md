@@ -130,6 +130,10 @@ python3 measure/sessions.py worktree         # failure 2 without the plugin (`le
 
 If `--update` prints `inside -> outside`, Claude Code has fixed part of failure 1. Please open an issue.
 
+## Changes
+
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
+
 ## License
 
 MIT
