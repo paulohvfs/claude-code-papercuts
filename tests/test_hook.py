@@ -20,10 +20,11 @@ class HookTest(unittest.TestCase):
         tools = os.path.join(self.base, "bin")
         for path in (self.config, os.path.join(self.project, ".claude"), tools):
             os.makedirs(path)
-        if not shutil.which("bwrap"):   # on Linux the sandbox counts as off without it
-            with open(os.path.join(tools, "bwrap"), "w") as handle:
-                handle.write("#!/bin/sh\n")
-            os.chmod(os.path.join(tools, "bwrap"), 0o755)
+        for name in ("bwrap", "socat"):   # on Linux the sandbox counts as off without them
+            if not shutil.which(name):
+                with open(os.path.join(tools, name), "w") as handle:
+                    handle.write("#!/bin/sh\n")
+                os.chmod(os.path.join(tools, name), 0o755)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
         self.env.update(CLAUDE_CONFIG_DIR=self.config, CLAUDE_PROJECT_DIR=self.project, PAPERCUTS_DEBUG="1",
                         PATH=os.environ["PATH"] + os.pathsep + tools)
@@ -93,14 +94,30 @@ class HookTest(unittest.TestCase):
         self.env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
         self.assertIsNone(self.failed("docker ps | head"))
 
+    def test_a_byte_order_mark_does_not_hide_a_file(self):
+        path = os.path.join(self.project, ".claude", "settings.json")
+        with open(path, "w", encoding="utf-8-sig") as handle:
+            json.dump({"sandbox": {"enabled": False}}, handle)
+        self.assertIsNone(self.failed("docker ps | head"))
+
+    def test_local_settings_come_from_the_main_checkout(self):
+        git = ["git", "-C", self.project, "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        worktree, sub = os.path.join(self.base, "linked"), os.path.join(self.project, "sub")
+        os.makedirs(sub)
+        subprocess.run(["git", "init", "-q", self.project], check=True)
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "start"], check=True)
+        subprocess.run(git + ["worktree", "add", "-q", worktree], check=True)
+        for folder in (worktree, sub):
+            self.env["CLAUDE_PROJECT_DIR"] = folder
+            self.settings(os.path.join(self.project, ".claude"), {}, "settings.local.json")
+            self.assertIsNotNone(self.failed("docker ps | head"))
+            self.settings(os.path.join(self.project, ".claude"), {"sandbox": {"enabled": False}}, "settings.local.json")
+            self.assertIsNone(self.failed("docker ps | head"))
+
     def test_worktree(self):
-        worktree = os.path.join(self.project, ".claude", "worktrees", "x")
-        os.makedirs(worktree)
-        self.assertIsNone(self.run_hook("PreToolUse", "cd " + self.project, cwd=worktree))
-        self.settings(self.config, {"permissions": {"additionalDirectories": [self.base]}})
-        self.assertEqual(self.run_hook("PreToolUse", "cd " + self.project, cwd=worktree)["permissionDecision"], "deny")
-        self.assertIsNone(self.run_hook("PreToolUse", "cd " + self.project, cwd=worktree, options={"worktree_guard": "false"}))
         self.assertIn("EnterWorktree", self.failed("pwd", error=LOCKED)["additionalContext"])
+        self.assertIsNone(self.failed("pwd", error=LOCKED, options={"worktree_hint": "false"}))
+        self.assertIsNone(self.failed("pwd", error=LOCKED, agent_id="a1"))   # a subagent cannot unlock the session
 
     def test_other_tools_and_odd_input(self):
         for payload in ({"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {}},

@@ -40,7 +40,7 @@ exit 7
 class Installed(Project):
     """A project whose Claude Code has the plugin, with the sandbox configured in the user's settings.json."""
 
-    def __init__(self, claude, options=None, additional=False, seen_by_hooks=True):
+    def __init__(self, claude, options=None, additional=False, linked_claude=False):
         super().__init__()
         self.claude = claude
         fetch = os.path.join(self.root, "bin", "fetch")
@@ -52,13 +52,11 @@ class Installed(Project):
                         "fetch"], check=True)
         config = {"sandbox": {"enabled": True, "failIfUnavailable": True, "excludedCommands": ["fetch *"]},
                   "permissions": {"allow": ["Bash", "EnterWorktree", "ExitWorktree"]}}
-        self.flags = {}
         if additional:
-            extra = {"additionalDirectories": [self.base]}
-            if seen_by_hooks:
-                config["permissions"].update(extra)
-            else:   # a hook cannot see what `claude --settings` brings
-                self.flags = {"permissions": extra}
+            config["permissions"]["additionalDirectories"] = [self.base]
+        if linked_claude:
+            os.makedirs(os.path.join(self.root, "shared"))
+            os.symlink("shared", os.path.join(self.root, ".claude"))
         with open(os.path.join(self.home, "settings.json"), "w") as handle:
             json.dump(config, handle)
         arguments = [claude, "plugin", "install", "papercuts", "--marketplace", REPOSITORY]
@@ -78,8 +76,7 @@ class Installed(Project):
 
     def start(self, claude, api, extra=(), config=None):
         return subprocess.Popen(
-            [claude, "-p", "go", "--model", "claude-haiku-4-5", "--settings", json.dumps(self.flags), "--output-format",
-             "stream-json", "--verbose"] + list(extra),
+            [claude, "-p", "go", "--model", "claude-haiku-4-5", "--output-format", "stream-json", "--verbose"] + list(extra),
             cwd=self.root, env=self.environment(api), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT)
 
@@ -131,14 +128,13 @@ def refuse(claude):
 
 def off(claude):
     """every option turned off: no hook says anything"""
-    project = Installed(claude, {"exclusion_hint": "off", "worktree_guard": "false", "leftover_cleanup": "false"},
+    project = Installed(claude, {"exclusion_hint": "off", "worktree_hint": "false", "leftover_cleanup": "false"},
                         additional=True)
     try:
         rows = project.play([bash("fetch a > out.txt"), bash("cd %s && pwd" % project.root), bash("pwd")],
                             ["--worktree", "probe"])
         return rows, [
             ("a call that stays in the sandbox gets no note", rows[0][2] and NOTE not in rows[0][1]),
-            ("the `cd` is not refused by the plugin", "would lock it" not in rows[1][1]),
             ("the session is locked, and nothing says how to get out", rows[2][2] and "EnterWorktree" not in rows[2][1])]
     finally:
         project.remove()
@@ -148,40 +144,36 @@ ENTER = [("ToolSearch", {"query": "select:EnterWorktree,ExitWorktree", "max_resu
          ("EnterWorktree", {"name": "probe"})]
 
 
-def guard(claude):
-    """the cd that would lock a worktree session is refused"""
+def recovery(claude, start, target):
+    """a locked session is told how to unlock itself, and that works"""
     project = Installed(claude, additional=True)
-    try:
-        rows = project.play([bash("cd %s && pwd" % project.root), bash("pwd"), bash("(cd %s && pwd)" % project.root),
-                             bash("cd bin && pwd"), bash("cd /tmp && pwd"), bash("pwd")], ["--worktree", "probe"])
-        return rows, [
-            ("the `cd` is refused", rows[0][2] and "would lock it" in rows[0][1]),
-            ("the session goes on", not rows[1][2] and ".claude/worktrees/probe" in rows[1][1]),
-            ("a subshell goes through the plugin", "would lock it" not in rows[2][1]),
-            ("a `cd` inside the worktree goes through", not rows[3][2]),
-            ("a `cd` out of the repository goes through", "would lock it" not in rows[4][1])]
-    finally:
-        project.remove()
-
-
-def recovery(claude, start):
-    """a session locked all the same is told how to unlock itself, and that works"""
-    project = Installed(claude, additional=True, seen_by_hooks=False)
     path = os.path.join(project.root, ".claude", "worktrees", "probe")
+    other = os.path.join(project.root, ".claude", "worktrees", "other")
+    subprocess.run(["git", "-C", project.root, "worktree", "add", "-q", other], check=True)
     back = [("EnterWorktree", {"path": path}), bash("echo first; pwd"), ("ExitWorktree", {"action": "keep"}),
             ("EnterWorktree", {"path": path}), bash("echo second; pwd")]
     try:
         before = ENTER if start == "tool" else ENTER[:1]
-        rows = project.play(before + [bash("cd %s && pwd" % project.root), bash("pwd")] + back,
+        folder = project.root if target == "main" else other
+        rows = project.play(before + [bash("cd %s && pwd" % folder), bash("pwd")] + back,
                             [] if start == "tool" else ["--worktree", "probe"])
-        locked, rest = rows[len(before) + 1], rows[len(before) + 2:]
+        moved, locked, rest = rows[len(before)], rows[len(before) + 1], rows[len(before) + 2:]
         return rows, [
+            ("the `cd` is not refused", not moved[2]),
             ("the session is locked", locked[2]),
-            ("the way out is given, with the path", "EnterWorktree" in locked[1] and path in locked[1]),
+            ("the way out is given, with the path", "call the EnterWorktree tool" in locked[1] and path in locked[1]),
             ("EnterWorktree alone unlocks it", not rest[1][2]),
             ("ExitWorktree and EnterWorktree unlock it", not rest[4][2] and path in rest[4][1])]
     finally:
         project.remove()
+
+
+def wait_for(path, process):
+    for _ in range(600):
+        if os.path.exists(path) or process.poll() is not None:
+            break
+        time.sleep(0.05)
+    time.sleep(0.5)
 
 
 def killed_session(project, folder=None):
@@ -189,11 +181,7 @@ def killed_session(project, folder=None):
     api = FakeApi([bash("echo x > started; sleep 41.%d" % os.getpid())])
     process = project.start(project.claude, api, *([["--worktree", folder]] if folder else []))
     root = os.path.join(project.root, ".claude", "worktrees", folder) if folder else project.root
-    for _ in range(600):
-        if os.path.exists(os.path.join(root, "started")) or process.poll() is not None:
-            break
-        time.sleep(0.05)
-    time.sleep(0.5)
+    wait_for(os.path.join(root, "started"), process)
     process.send_signal(signal.SIGKILL)
     process.communicate()
     api.close()
@@ -217,12 +205,23 @@ def cleanup(claude):
     """Linux: the next session removes what a killed one left, in the project and in a worktree"""
     project = Installed(claude)
     try:
+        closed = threading.Event()   # another session, open before the one that is killed and waiting for its next command
+        api = FakeApi([bash("echo x > open")], after=lambda index: closed.wait(60))
+        open_session = project.start(claude, api)
+        wait_for(os.path.join(project.root, "open"), open_session)
         left = killed_session(project)
-        api, output = project.session(claude, [bash("echo a")])
+        beside = project.session(claude, [bash("echo a")])[1]
+        kept = placeholders(project)
+        closed.set()
+        open_session.communicate()
+        api.close()
+        output = project.session(claude, [bash("echo a")])[1]
         after = placeholders(project)
-        rows = [("killed session", "\n".join(left), False), ("next session", output[:3000], False),
+        rows = [("killed session", "\n".join(left), False), ("kept", "%d of %d" % (len(kept), len(left)), False),
+                ("beside", beside[:1500], False), ("next session", output[:1500], False),
                 ("still there", "\n".join(after), False)]
         checks = [("the killed session left files behind", len(left) > 3),
+                  ("with another session open they stay, and the user is told", kept == left and "so they stay" in beside),
                   ("the next session removed all of them", not after),
                   ("and said so", "papercuts: removed" in output)]
         left = killed_session(project, "probe")
@@ -235,52 +234,53 @@ def cleanup(claude):
         project.remove()
 
 
-def live(claude):
+def live(claude, sessions_seen, linked_claude=False):
     """Linux: a cleanup that never stops takes nothing from the sandboxes that are running
 
-    It can still make a call fail to start: another session's sandbox has found an old leftover and not mounted it yet.
-    That is counted and not checked, because in use the cleanup runs once, when a session starts."""
-    project = Installed(claude, {"leftover_cleanup": "false"})
-    running, removed, rounds = True, [], 0
+    sessions_seen=False hides the open sessions from it, so that only the look at the mounts is left. A call can then fail
+    to start: its sandbox has found an old leftover and not mounted it yet. That is counted, not checked."""
+    project = Installed(claude, {"leftover_cleanup": "false"}, linked_claude=linked_claude)
     guarded = os.path.join(project.root, ".claude", "settings.json")
     ended = os.path.join(project.root, "ended")
-
-    def loop():
-        nonlocal rounds
-        while running:
-            removed.extend((path, time.time()) for path in leftovers.clean([project.root]))
-            rounds += 1
-
+    cleaner = ("import json, sys, time; sys.path.insert(0, %r); from papercuts import leftovers\n" % REPOSITORY
+               + ("" if sessions_seen else "leftovers.other_sessions = set\n")
+               + "while True:\n for path in leftovers.clean(%r)[0]: print(json.dumps([path, time.time()]), flush=True)"
+               % project.root)
     # it tries to write when the file is older than MINIMUM_AGE: only the look at the mounts protects it by then
     write = ("sleep %d; rm -f .claude/settings.json; echo broken > .claude/settings.json; echo wrote=$?; "
              "date +%%s.%%N > ended" % (leftovers.MINIMUM_AGE + 3))
-    cleaner = threading.Thread(target=loop)
+    process = subprocess.Popen([sys.executable, "-c", cleaner], stdout=subprocess.PIPE)
     try:
-        cleaner.start()
-        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
             long = pool.submit(project.play, [bash(write)])
-            # these go on after the long one: its files are then old, unmounted, and about to be used again
-            short = [pool.submit(project.play, [bash("sleep 0.5; echo %d" % i) for i in range(36)]) for _ in range(2)]
-            rows, others = long.result(), [row for one in short for row in one.result()]
+            # it goes on after the long one, whose files are then old, unmounted, and about to be used again
+            short = pool.submit(project.play, [bash("sleep 0.5; echo %d" % i) for i in range(36)])
+            rows, others = long.result(), short.result()
+        process.kill()
+        removed = [json.loads(line) for line in process.communicate()[0].decode().splitlines()]
         with open(ended) as handle:
             end = float(handle.read())
         broken, early = [row for row in others if row[2]], [path for path, when in removed if when < end]
-        times = ["%s %+.3f s" % (os.path.relpath(path, project.root), when - end) for path, when in removed]
-        return rows + broken[:5] + [("removed", "%d rounds: %s" % (rounds, ", ".join(times)), False)], [
-            ("a protected file stays protected", "wrote=1" in rows[0][1] and not os.path.exists(guarded)),
-            ("nothing was removed while its sandbox was running (%d removed after)" % len(removed), not early),
-            ("%d of %d calls of the other sessions failed to start (not a check)" % (len(broken), len(others)), True)]
+        failed = "%d of %d calls of the other session failed to start" % (len(broken), len(others))
+        checks = [("a protected file stays protected", "wrote=1" in rows[0][1] and not os.path.exists(guarded)),
+                  ("nothing was removed while its sandbox was running", not early)]
+        if sessions_seen:
+            checks += [("nothing was removed while a session was open (%d)" % len(removed), not removed), (failed, not broken)]
+        else:
+            checks += [(failed + " (not a check)", True)]
+        return rows + broken[:5], checks
     finally:
-        running = False
-        cleaner.join()
+        process.kill()
         project.remove()
 
 
-CASES = {"explain": explain, "refuse": refuse, "off": off, "guard": guard,
-         "recovery-tool": lambda claude: recovery(claude, "tool"),
-         "recovery-flag": lambda claude: recovery(claude, "flag")}
+CASES = {"explain": explain, "refuse": refuse, "off": off,
+         "recovery-tool": lambda claude: recovery(claude, "tool", "main"),
+         "recovery-flag": lambda claude: recovery(claude, "flag", "main"),
+         "recovery-other": lambda claude: recovery(claude, "flag", "other")}
 if sys.platform.startswith("linux"):
-    CASES.update(cleanup=cleanup, live=live)
+    CASES.update({"cleanup": cleanup, "live": lambda claude: live(claude, True),
+                  "live-mounts": lambda claude: live(claude, False, linked_claude=True)})
 
 
 def main():

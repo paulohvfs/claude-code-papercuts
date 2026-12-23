@@ -67,6 +67,13 @@ class Project:
         return sorted(found)
 
     def remove(self):
+        if os.path.isdir("/proc"):   # a killed session leaves the socat helpers of its sandbox running
+            for pid in filter(str.isdigit, os.listdir("/proc")):
+                try:
+                    if os.readlink("/proc/%s/cwd" % pid).startswith(self.base):
+                        os.kill(int(pid), signal.SIGKILL)
+                except OSError:
+                    pass
         shutil.rmtree(self.base, ignore_errors=True)
 
 

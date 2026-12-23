@@ -5,13 +5,10 @@ these after each command, but a session killed with SIGKILL (out of memory, `kil
 behind, and later sessions keep them. They clutter `git status`, `.git/config.lock` makes every `git config` and
 `git push -u` fail, and an empty settings.local.json stops Claude Code from saving a permission.
 
-A file is removed only when all of this holds: a known name, empty, mode 0444, owned by this user, older than
-MINIMUM_AGE, not tracked by git, and not mounted in any sandbox that is still running.
-
-One gap is left. A sandbox that another session is starting right now may have found an old leftover and not mounted it
-yet; if the file goes away in between, that one call fails with "bwrap: Can't get type of source". With the cleanup
-running in a loop it was 1 call in 72 (measure/plugin.py live). It runs once per session start, and only acts when there
-are leftovers.
+Removing one that is in use is worse than leaving it: the mount goes away with the file, inside the sandbox too, and the
+command that is running there can write what it was kept from. So a file goes only when all of this holds: a known name,
+empty, mode 0444, owned by this user, older than MINIMUM_AGE, not tracked by git, not mounted in any sandbox, and no other
+Claude Code session open that would mount it for its next command.
 """
 import os
 import stat
@@ -19,13 +16,13 @@ import subprocess
 import sys
 import time
 
-NAMES = (
-    ".bash_profile", ".bashrc", ".gitconfig", ".gitmodules", ".idea", ".mcp.json", ".profile", ".ripgreprc", ".vscode",
-    ".zprofile", ".zshrc",
-    ".claude/agents", ".claude/commands", ".claude/hooks", ".claude/launch.json", ".claude/loop.md",
-    ".claude/output-styles", ".claude/routines", ".claude/scheduled_tasks.json", ".claude/settings.json",
-    ".claude/settings.local.json", ".claude/skills", ".claude/workflows",
-)
+from papercuts import repository
+
+IN_FOLDER = (".bash_profile", ".bashrc", ".gitconfig", ".gitmodules", ".idea", ".mcp.json", ".profile", ".ripgreprc",
+             ".vscode", ".zprofile", ".zshrc")
+IN_CLAUDE = (".cc-writes", "agents", "commands", "hooks", "launch.json", "loop.md", "output-styles", "routines",
+             "scheduled_tasks.json", "settings.json", "settings.local.json", "skills", "workflows")
+IN_GIT = ("config.lock",)
 MINIMUM_AGE = 15   # seconds: a sandbox that is starting creates the file a moment before it mounts it
 
 
@@ -38,14 +35,27 @@ def is_placeholder(path, now):
             and info.st_uid == os.getuid() and now - info.st_mtime >= MINIMUM_AGE)
 
 
-def git(folder, *arguments):
-    """Output of a git command, "" when it fails, None when git could not run."""
+def places(folder):
+    """{folder: names}, without symlinks: where the sandbox of a session started in this folder puts its files."""
+    found = {}
+    for path, names in ((folder, IN_FOLDER), (os.path.join(folder, ".claude"), IN_CLAUDE),
+                        (repository.find(folder)[1], IN_GIT)):
+        if path and os.path.isdir(path):
+            found[os.path.realpath(path)] = names
+    return found
+
+
+def untracked(folder, names):
+    """The names git does not track in this folder. None of them when git cannot say."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}   # set inside a git hook
     try:
-        done = subprocess.run(["git", "-C", folder] + list(arguments), stdout=subprocess.PIPE,
+        done = subprocess.run(["git", "-C", folder, "ls-files", "-z", "--"] + names, env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, timeout=5)
     except (OSError, subprocess.SubprocessError):
-        return None
-    return os.fsdecode(done.stdout) if done.returncode == 0 else ""
+        return []
+    if done.returncode:
+        return [] if repository.find(folder)[0] else names
+    return [name for name in names if name not in os.fsdecode(done.stdout).split("\0")]
 
 
 def unescape(field):
@@ -54,62 +64,92 @@ def unescape(field):
     return parts[0] + "".join(chr(int(part[:3], 8)) + part[3:] for part in parts[1:])
 
 
-def mount_points(proc="/proc"):
-    """Every mount point of every process of this user, or None when a sandbox cannot be looked into."""
-    points, seen = set(), set()
+def processes(proc):
     for pid in os.listdir(proc):
-        if not pid.isdigit():
-            continue
-        folder = os.path.join(proc, pid)
+        if pid.isdigit():
+            yield pid, os.path.join(proc, pid)
+
+
+def program(process):
+    try:
+        with open(os.path.join(process, "comm")) as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def mounted(paths, proc="/proc"):
+    """Which of these files are mounted over in a sandbox. All of them when a sandbox cannot be looked into.
+
+    A sandbox may know the file by another path, so the folders are compared by device and inode."""
+    wanted, found, seen = {}, set(), set()
+    for path in paths:
+        info = os.stat(os.path.dirname(path))
+        wanted.setdefault(os.path.basename(path), {})[(info.st_dev, info.st_ino)] = path
+    for _, process in processes(proc):
         try:
-            namespace = os.readlink(os.path.join(folder, "ns", "mnt"))
+            namespace = os.readlink(os.path.join(process, "ns", "mnt"))
             if namespace in seen:
                 continue
-            with open(os.path.join(folder, "mountinfo"), encoding="utf-8", errors="surrogateescape") as handle:
-                points.update(unescape(line.split(" ")[4]) for line in handle)
+            with open(os.path.join(process, "mountinfo"), encoding="utf-8", errors="surrogateescape") as handle:
+                points = [unescape(line.split(" ")[4]) for line in handle]
+            for folder, name in map(os.path.split, points):
+                if name in wanted:
+                    info = os.stat(os.path.join(process, "root") + folder)
+                    found.add(wanted[name].get((info.st_dev, info.st_ino)))
             seen.add(namespace)
-        except FileNotFoundError:
-            continue   # the process ended
         except OSError:
-            if is_own_sandbox(folder):
-                return None
-    return points
+            # it ended, belongs to someone else, or is a sandbox of ours that hides itself
+            try:
+                if program(process) == "bwrap" and os.stat(process).st_uid == os.getuid():
+                    return set(paths)
+            except OSError:
+                pass
+    return found - {None}
 
 
-def is_own_sandbox(folder):
-    try:
-        with open(os.path.join(folder, "comm")) as handle:
-            return handle.read().strip() == "bwrap" and os.stat(folder).st_uid == os.getuid()
-    except OSError:
-        return False
+def other_sessions(proc="/proc"):
+    """The folders where the other Claude Code sessions of this user were started."""
+    own, pid = None, str(os.getpid())
+    while own is None and pid not in ("0", "1", ""):
+        if program(os.path.join(proc, pid)) == "claude":
+            own = pid
+        try:
+            with open(os.path.join(proc, pid, "stat"), encoding="utf-8", errors="replace") as handle:
+                pid = handle.read().rpartition(")")[2].split()[1]
+        except (OSError, IndexError):
+            pid = ""
+    folders = set()
+    for pid, process in processes(proc):
+        if pid != own and program(process) == "claude":
+            try:
+                folders.add(os.readlink(os.path.join(process, "cwd")))
+            except OSError:
+                pass   # it ended, or belongs to someone else
+    return folders
 
 
-def clean(folders):
-    """Remove the leftovers in these folders and return their paths."""
-    if not sys.platform.startswith("linux"):
-        return []
-    home, now, found = os.path.realpath(os.path.expanduser("~")), time.time(), []
-    for folder in dict.fromkeys(os.path.realpath(folder) for folder in folders):
-        if folder in ("/", home) or not os.path.isdir(folder):
-            continue
-        here = [name for name in NAMES if is_placeholder(os.path.join(folder, name), now)]
-        if here:
-            tracked = git(folder, "ls-files", "-z", "--", *here)
-            if tracked is None:
-                continue
-            found += [os.path.join(folder, name) for name in here if name not in tracked.split("\0")]
-        common = (git(folder, "rev-parse", "--git-common-dir") or "").strip()
-        lock = os.path.join(folder, common, "config.lock")
-        if common and is_placeholder(lock, now):
-            found.append(os.path.realpath(lock))
-    found = list(dict.fromkeys(found))
-    mounted = mount_points() if found else set()
-    removed = []
-    for path in found if mounted is not None else []:
-        if path not in mounted and is_placeholder(path, now):
+def clean(folder):
+    """(removed, kept): the leftovers of sessions started in this folder. kept: another session is open there."""
+    if not sys.platform.startswith("linux") or os.path.realpath(folder) in ("/", os.path.realpath(os.path.expanduser("~"))):
+        return [], []
+    now, found = time.time(), []
+    for place, names in places(folder).items():
+        here = [name for name in names if is_placeholder(os.path.join(place, name), now)]
+        if here and names is not IN_GIT:
+            here = untracked(place, here)
+        found += [os.path.join(place, name) for name in here]
+    if not found:
+        return [], []
+    in_use = mounted(found)
+    found = [path for path in found if path not in in_use]
+    busy = {place for other in other_sessions() for place in places(other)}
+    removed, kept = [], [path for path in found if os.path.dirname(path) in busy]
+    for path in found:
+        if path not in kept and is_placeholder(path, now):
             try:
                 os.unlink(path)
                 removed.append(path)
             except OSError:
                 pass
-    return removed
+    return removed, kept

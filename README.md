@@ -8,8 +8,8 @@ Each one has an open issue. The plugin is a stopgap: when the issue is fixed, tu
 | | Symptom | What the plugin does |
 |---|---|---|
 | [1](#1-an-excluded-command-that-stays-in-the-sandbox) | A command listed in `sandbox.excludedCommands` still runs inside the sandbox | Tells Claude why, after the call fails, and how to write it |
-| [2](#2-a-cd-that-locks-a-worktree-session) | After one `cd`, a worktree session refuses every Bash call, `pwd` included | Refuses that `cd`; tells a locked session how to unlock itself |
-| [3](#3-empty-files-left-by-a-killed-sandbox-linux) | Empty read-only files in the project, and `git config` fails with `could not lock config file` | Removes them when a session starts |
+| [2](#2-a-cd-that-locks-a-worktree-session) | After one `cd`, a worktree session refuses every Bash call, `pwd` included | Tells Claude how to unlock the session |
+| [3](#3-empty-files-left-by-a-killed-sandbox-linux) | Empty read-only files in the project, and `git config` fails with `could not lock config file` | Removes them when a session starts, if no other session is open there |
 
 Reproduced on Claude Code 2.1.354 (Linux) and 2.1.356 (macOS).
 
@@ -57,14 +57,13 @@ sandboxed commands write to.
 
 ### 2. A cd that locks a worktree session
 
-A session started with `--worktree` or `EnterWorktree` may not run commands in the main checkout. Normally a `cd` there is
-undone after the call. When the repository is inside an additional directory (`permissions.additionalDirectories`,
-`--add-dir`), it is not undone, and from then on every Bash call is refused, including the `cd` back
-([#101160](https://github.com/anthropics/claude-code/issues/101160)).
+A session started with `--worktree` or `EnterWorktree` may not run commands in the main checkout or in another worktree.
+Normally a `cd` there is undone after the call. When the folder is inside an additional directory
+(`permissions.additionalDirectories`, `--add-dir`), it is not undone, and from then on every Bash call is refused, including
+the `cd` back ([#101160](https://github.com/anthropics/claude-code/issues/101160)).
 
-The plugin refuses that one `cd` and suggests a subshell or `git -C`. If the session gets locked in a way the plugin could
-not foresee, it tells Claude the way out, which the refusal leaves out: call `EnterWorktree` with the `path` of the
-worktree.
+There is a way out, and the refusal does not mention it: calling `EnterWorktree` with the `path` of the worktree. The plugin
+tells Claude that on the first refused call.
 
 ### 3. Empty files left by a killed sandbox (Linux)
 
@@ -74,9 +73,12 @@ To protect a path that does not exist, the sandbox creates an empty file and mou
 empty files in `git status`. `.git/config.lock` is the worst: every `git config` and `git push -u` fails until someone
 deletes it.
 
-When a session starts, the plugin removes them and says so. A file goes only if it has one of the known names, is empty, is
-read-only (mode 0444), belongs to you, is older than 15 seconds, is not tracked by git and is not mounted in a sandbox
-that is running.
+When a session starts, the plugin removes them from the folder it starts in and says so. A file goes only if it has one of
+the known names, is empty, is read-only (mode 0444), belongs to you, is older than 15 seconds and is not tracked by git.
+
+Deleting one that is in use would take the protection away from the command that is running, so a file also stays when it is
+mounted in a sandbox, or when another Claude Code session is open in the same folder. In that case the plugin tells you that
+it found them.
 
 ## Options
 
@@ -85,20 +87,22 @@ Set them with `/plugin`, or on install with `--config exclusion_hint=refuse`.
 | Option | Default | |
 |---|---|---|
 | `exclusion_hint` | `explain` | `explain` after the failure, `refuse` before the call runs, or `off` |
-| `worktree_guard` | `true` | Failure 2 |
+| `worktree_hint` | `true` | Failure 2 |
 | `leftover_cleanup` | `true` | Failure 3 |
 
 ## Limits
 
 - Hooks are not told the sandbox settings in effect
   ([#113778](https://github.com/anthropics/claude-code/issues/113778)), so the plugin reads the settings files. It does not
-  see what comes from `claude --settings`, `--add-dir` or `/add-dir`. Then it says nothing about failure 1, and for failure
-  2 it only gives the way out.
+  see `claude --settings`, a macOS configuration profile or settings from an admin console. If one of those turns the sandbox
+  off or on, the note about failure 1 can be missing or wrong: set `exclusion_hint` to `off` there.
 - When it is not sure how a command line reads, it says nothing. `case`, functions and a command name that comes from a
   variable are among those.
 - Each Bash call starts two short Python processes: about 40 ms in total on a laptop, 80 ms on a busy server.
-- If another session is starting a sandbox in the same folder at the very moment old leftovers are removed, that one
-  command can fail with `bwrap: Can't get type of source`. Running it again works.
+- The cleanup sees the sessions and sandboxes that `/proc` shows to your user. If the same project is open both in a container
+  and outside it, or by two users, set `leftover_cleanup` to `false`.
+- It does not clean your home folder, the additional directories, or files for paths in your own `Edit(...)` deny rules, such
+  as an empty `.env`. Delete those by hand.
 - If something goes wrong in a hook, it stays silent and the session goes on. `PAPERCUTS_DEBUG=1` shows the error.
 
 ## Measuring again

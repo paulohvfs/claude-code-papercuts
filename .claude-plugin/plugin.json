@@ -16,10 +16,10 @@
       "options": ["explain", "refuse", "off"],
       "default": "explain"
     },
-    "worktree_guard": {
+    "worktree_hint": {
       "type": "boolean",
-      "title": "Worktree sessions",
-      "description": "Refuse a cd that would lock a worktree session, and say how to unlock one that is locked.",
+      "title": "Locked worktree sessions",
+      "description": "Tell Claude how to unlock a worktree session that refuses every Bash call.",
       "default": true
     },
     "leftover_cleanup": {

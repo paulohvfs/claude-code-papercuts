@@ -22,25 +22,22 @@ def deny(reason):
     answer("PreToolUse", permissionDecision="deny", permissionDecisionReason=reason)
 
 
-def before(event, settings, text, cwd):
-    from papercuts import exclusions, worktrees
-    if option("worktree_guard", "true") != "false" and worktrees.MARK in os.path.realpath(cwd) + "/":
-        reason = worktrees.refusal(text, cwd, settings().additional_directories())
-        if reason:
-            return deny(reason)
-    if option("exclusion_hint", "explain") == "refuse" and not event["tool_input"].get("dangerouslyDisableSandbox"):
-        finding, tmpdir = exclusions.analyse(text, settings().excluded_commands())
-        if finding:
-            return deny(exclusions.refuse(finding))
-        if tmpdir:
-            return deny(exclusions.tmpdir_note(sandbox_tmpdir()))
+def before(event, settings, text):
+    from papercuts import exclusions
+    if option("exclusion_hint", "explain") != "refuse" or event["tool_input"].get("dangerouslyDisableSandbox"):
+        return
+    finding, tmpdir = exclusions.analyse(text, settings().excluded_commands())
+    if finding:
+        deny(exclusions.refuse(finding))
+    elif tmpdir:
+        deny(exclusions.tmpdir_note(sandbox_tmpdir()))
 
 
 def after(event, settings, text):
     from papercuts import exclusions, worktrees
     name, failed = event["hook_event_name"], event["hook_event_name"] == "PostToolUseFailure"
     error = str(event.get("error") or "")
-    if failed and option("worktree_guard", "true") != "false":
+    if failed and option("worktree_hint", "true") != "false" and not event.get("agent_id"):   # a subagent cannot do it
         way_out = worktrees.recovery(error)
         if way_out:
             return answer(name, additionalContext=way_out)
@@ -62,15 +59,26 @@ def after(event, settings, text):
         answer(name, additionalContext=exclusions.tmpdir_note(sandbox_tmpdir()))
 
 
-def session_start(settings, cwd, project):
+def session_start(folders):
     from papercuts import leftovers
-    if option("leftover_cleanup", "true") == "false" or not sys.platform.startswith("linux"):
+    if option("leftover_cleanup", "true") == "false":
         return
-    removed = leftovers.clean([cwd, project] + settings().additional_directories())
-    if removed:
-        shown = ", ".join(removed[:3]) + (" and %d more" % (len(removed) - 3) if len(removed) > 3 else "")
-        print(json.dumps({"systemMessage": "papercuts: removed empty files that a killed session's sandbox "
-                                           "left behind: " + shown}))
+    messages = []
+    for folder in dict.fromkeys(map(os.path.realpath, folders)):
+        removed, kept = leftovers.clean(folder)
+        if removed:
+            messages.append("removed " + listed(removed, folder))
+        if kept:
+            messages.append("found %s. Another Claude Code session is open there, so they stay; start a session when it "
+                            "is closed and they will be removed" % listed(kept, folder))
+    if messages:
+        print(json.dumps({"systemMessage": "papercuts: " + "; ".join(messages) + "."}))
+
+
+def listed(paths, folder):
+    names = [os.path.relpath(path, folder) for path in paths]
+    return "%d empty files that the sandbox of a killed session left in %s (%s%s)" % (
+        len(names), folder, ", ".join(names[:3]), ", …" if len(names) > 3 else "")
 
 
 def sandbox_tmpdir():
@@ -88,14 +96,14 @@ def main():
         return Settings(project)
 
     if name == "SessionStart":
-        return session_start(settings, cwd, project)
+        return session_start([cwd, project])
     if event.get("tool_name") != "Bash" or not isinstance(event.get("tool_input"), dict):
         return
     text = event["tool_input"].get("command")
     if not isinstance(text, str) or not text.strip():
         return
     if name == "PreToolUse":
-        before(event, settings, text, cwd)
+        before(event, settings, text)
     elif name in ("PostToolUse", "PostToolUseFailure"):
         after(event, settings, text)
 
