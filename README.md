@@ -128,8 +128,6 @@ python3 measure/plugin.py                    # install the plugin in a throwaway
 python3 measure/sessions.py worktree         # failure 2 without the plugin (`leftovers` for failure 3)
 ```
 
-On macOS 26 and older, `--update` needs the `timeout` command: `brew install coreutils`.
-
 If `--update` prints `inside -> outside`, Claude Code has fixed part of failure 1. Please open an issue.
 
 ## Changes

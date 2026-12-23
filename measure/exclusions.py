@@ -32,6 +32,15 @@ echo "PROBE-$where tmpdir=$TMPDIR" >> "$PROBE_LOG"
 exit 0
 """
 
+TIMEOUT = """#!/bin/sh
+# stands in for timeout where there is none, as on macOS 26: runs the command, without the limit
+while :; do
+  case "$1" in -s|-k) shift 2 ;; -*) shift ;; *) break ;; esac
+done
+shift
+exec "$@"
+"""
+
 SHAPES = [line for line in r"""
 probe
 probe a b
@@ -187,6 +196,11 @@ def make_project(base):
     with open(probe, "w") as handle:
         handle.write(PROBE)
     os.chmod(probe, 0o755)
+    if not shutil.which("timeout"):
+        timeout = os.path.join(project, "bin", "timeout")
+        with open(timeout, "w") as handle:
+            handle.write(TIMEOUT)
+        os.chmod(timeout, 0o755)
     for args in (["init", "-q"], ["config", "alias.where", "!" + probe]):
         subprocess.run(["git", "-C", project] + args, check=True)
     return project, home, probe
