@@ -1,8 +1,8 @@
 """Commands listed in sandbox.excludedCommands that stay in the sandbox because of how the call is written.
 
 Claude Code takes a Bash call out of the sandbox only when an entry covers every command in it, and keeps it inside for
-several other shapes. The command then fails with an error that never mentions the sandbox: Docker "not running", a TLS
-error, a password prompt, a 404. Nothing tells Claude why, so it diagnoses the wrong thing.
+several other shapes. The command then fails with its own error: Docker "not running", a TLS error, a password prompt, a
+404. Nothing says that the exclusion did not apply, or why, so Claude diagnoses the wrong thing.
 
 Every rule below was measured, not read from a description: see measure/exclusions.py and measure/results/. A shape
 that was not measured is taken as leaving the sandbox, so the hook stays silent about it.
@@ -12,14 +12,16 @@ import re
 
 from papercuts import shell
 
-# Assignments in front of a command that do not keep it in the sandbox. Any other name does.
-HARMLESS_VARIABLES = set("""
-ANTHROPIC_API_KEY BLOCKSIZE BLOCK_SIZE CGO_ENABLED CHARSET CI CLICOLOR CLICOLOR_FORCE COLORTERM FORCE_COLOR GCC_COLORS
-GIT_TERMINAL_PROMPT GO111MODULE GOARCH GOEXPERIMENT GOOS GREP_COLOR GREP_COLORS LANG LANGUAGE LC_TIME LS_COLORS NODE_ENV
-NO_COLOR PYTEST_DISABLE_PLUGIN_AUTOLOAD PYTHONDONTWRITEBYTECODE PYTHONUNBUFFERED RUST_BACKTRACE RUST_LOG TERM TIME_STYLE TZ
-""".split())
+# Assignments in front of a command that do not keep it in the sandbox, with the values that go through. Any other does.
+PLAIN, NUMBER, LOCALE = r"[\w./:@%+,=-]*", r"\d+", r"(?i:C|POSIX|(?:[\w-]+\.)?utf-?8(?:@\w+)?)"
+HARMLESS_VARIABLES = dict.fromkeys("""
+ANTHROPIC_API_KEY BLOCKSIZE BLOCK_SIZE CGO_ENABLED CHARSET CI CLICOLOR CLICOLOR_FORCE COLORTERM DEBIAN_FRONTEND FORCE_COLOR
+GCC_COLORS GIT_TERMINAL_PROMPT GO111MODULE GOARCH GOEXPERIMENT GOOS GREP_COLOR GREP_COLORS LANG LANGUAGE LC_TIME LSCOLORS
+LS_COLORS NODE_ENV NO_COLOR PYTEST_DISABLE_PLUGIN_AUTOLOAD PYTHONDONTWRITEBYTECODE PYTHONUNBUFFERED RUST_BACKTRACE RUST_LOG
+TERM TIME_STYLE TZ
+""".split(), PLAIN)
+HARMLESS_VARIABLES.update(COLUMNS=NUMBER, LINES=NUMBER, LC_ALL=LOCALE, LC_CTYPE=LOCALE)
 ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)\+?=(.*)", re.S)
-PLAIN_VALUE = re.compile(r"[\w./:@%+,=-]*")
 
 # Programs that run the rest of their arguments. Claude Code looks through the first group and not through the second.
 TRANSPARENT = {"env": ("-u", "-C", "-S"), "nohup": (), "time": (), "timeout": ("-s", "-k"), "nice": ("-n",), "stdbuf": ()}
@@ -28,76 +30,120 @@ OPAQUE = {"command": (), "exec": ("-a",), "eval": (), "builtin": (), "noglob": (
           "xargs": ("-I", "-n", "-P", "-L", "-s", "-d", "-a", "-E"), "setsid": (), "ionice": ("-c", "-n", "-p"),
           "caffeinate": ("-t", "-w"), "unshare": ()}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
-GIT_STAYS = {"-C": True, "-c": True, "--git-dir": True, "--work-tree": True, "--exec-path": False, "--config-env": True}
+# Options before the git subcommand that keep it in the sandbox -> (takes a value, the reason to give)
+GIT_STAYS = {"-C": (True, "git-folder"), "--git-dir": (True, "git-folder"), "--work-tree": (True, "git-folder"),
+             "-c": (True, "git-option"), "--config-env": (True, "git-option"), "--exec-path": (False, "git-option")}
 DIRECTORY = {"cd", "pushd", "popd"}
-BRACES = re.compile(r"\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}")
+PIPES, INPUT = ("|", "|&"), ("<", "<<", "<<-", "<<<", "<>")
+BRACES = re.compile(r"\{[^{}\s]*\}")   # an expansion when there is a comma or `..` in it
+EQUALS = re.compile(r"=(?:$|(?:''|\"\")*(?:['\"]?[A-Za-z_]|\"?\$))")   # zsh reads =name as the path of that command
 TMPDIR = re.compile(r"\$(?:TMPDIR\b|\{TMPDIR\b)")
 
 # reason -> (what the call does, what to do instead)
 REASONS = {
-    "directory": ("changes directory with `{detail}`", "run `cd` in a call of its own first (it carries over), then the command"),
-    "git": ("puts `{detail}` before the git subcommand", "run git from that folder instead (a `cd` in an earlier call carries over)"),
-    "other": ("also runs `{detail}`, which is not excluded", "run the excluded command in a call of its own and use its output in the next call"),
+    "directory": ("changes directory with `{detail}`",
+                  "run `cd` in a call of its own first, then the command. The `cd` carries over only if the folder is inside the "
+                  "project or an additional directory; for any other, name the folder with an option of the command, such as "
+                  "`make -C DIR`"),
+    "git-folder": ("puts `{detail}` before the git subcommand",
+                   "run `cd` to that folder in a call of its own first, then git without the option. The `cd` carries over "
+                   "only if the folder is inside the project or an additional directory; for any other, the exclusion covers "
+                   "no form of it"),
+    "git-option": ("puts `{detail}` before the git subcommand",
+                   "leave the option out. If git needs it, the user can set it in the git configuration"),
+    "other": ("also runs `{detail}`, which is not excluded",
+              "run the excluded command in a call of its own and use its output in the next call"),
+    "input": ("gives the command input with `{detail}`",
+              "pass the input as an argument or an option (`-c '...'`, `-f FILE`). Do not just drop it: the command would read "
+              "nothing and could still succeed. If it only reads stdin, the exclusion covers no form of it"),
     "redirect": ("redirects with `{detail}`", "drop the redirection (`2>&1` is fine) and write the file in another call"),
-    "substitution": ("contains `$(…)`, a backquote or `<(…)`, which counts even inside quotes", "write the value out literally"),
+    "substitution": ("contains `$(…)`, a backquote or `<(…)`, which counts even inside quotes",
+                     "write the value out literally"),
     "group": ("runs it in a subshell, a group, a loop or a condition", "run it at the top level, one call per command"),
     "variable": ("sets `{detail}` in front of it", "use a command-line option instead of the variable"),
     "wrapper": ("runs it through `{detail}`", "start the call with the command itself"),
     "path": ("writes the program as `{detail}`", "write the program the way the excludedCommands entry does"),
     "quoting": ("quotes part of the command name, `{detail}`", "write the command name without quotes"),
     "braces": ("has the brace expansion `{detail}`", "write the words out"),
-    "equals": ("has the unquoted word `{detail}`", "quote that word"),
+    "equals": ("has the unquoted word `{detail}`", "put that whole word in quotes, the `=` too"),
     "ansi": ("uses `$'…'`", "use plain quotes"),
+}
+# In a subagent every call starts in the same folder, whatever an earlier `cd` did.
+SUBAGENT = {
+    "directory": "name the folder with an option of the command, such as `make -C DIR`, or leave the `cd` out if that is "
+                 "where the subagent starts. A `cd` in an earlier call does not carry over in a subagent",
+    "git-folder": "leave this command to the main conversation. In a subagent a `cd` in an earlier call does not carry over, so "
+                  "the exclusion covers no form of git in another folder",
 }
 
 
-def compile_entry(entry):
-    """An excludedCommands entry has the syntax of a Bash(...) permission rule."""
-    entry = " ".join(entry.split())
-    if entry.endswith(":*"):
-        entry = entry[:-2] + " *"
-    tail = ""
-    if entry.endswith(" *"):
-        entry, tail = entry[:-2], "(?: .*)?"
-    return re.compile(".*".join(re.escape(part) for part in entry.split("*")) + tail, re.S)
+def covers(entry, text):
+    """Whether an excludedCommands entry, which has the syntax of a Bash(...) permission rule, is about this command."""
+    entry = re.sub(r"\s+", " ", entry)
+    if entry.endswith(":*"):   # a literal prefix: another `*` before it is not a wildcard
+        return text == entry[:-2] or text.startswith(entry[:-2] + " ")
+    first, *middle = entry.split("*")
+    if not middle:
+        return text == entry
+    if middle == [""] and first.endswith(" ") and text == first[:-1]:   # `docker *` is about `docker` too
+        return True
+    last = middle.pop()
+    position, end = len(first), len(text) - len(last)
+    if position > end or not text.startswith(first) or not text.endswith(last):
+        return False
+    for part in middle:
+        position = text.find(part, position, end)
+        if position < 0:
+            return False
+        position += len(part)
+    return True
 
 
 class Finding:
-    """names: the excluded commands in the call. reasons: [(key, detail)], why the call stays in the sandbox."""
+    """names: the excluded commands in the call. reasons: (key, detail) pairs, why the call stays in the sandbox."""
 
     def __init__(self):
-        self.names, self.reasons = [], []
+        self.names, self.reasons = [], {}   # reasons: a dict only to keep each pair once, in order
 
     def add(self, key, detail=""):
-        if key not in [known for known, _ in self.reasons]:
-            self.reasons.append((key, detail))
+        self.reasons[key, detail] = True
 
 
 class Analysis:
     def __init__(self, text, entries):
-        self.entries = [compile_entry(entry) for entry in entries]
+        self.entries, self.line = entries, shell.parse(text)
+        findings, feeds = [], False
+        for command in reversed(self.line.commands):   # from the end, to know what each command pipes into
+            self.finding = Finding()
+            feeds = feeds and command.after in PIPES
+            self.command(command, feeds)
+            feeds = feeds or bool(self.finding.names)
+            findings.append(self.finding)
         self.finding = Finding()
-        self.line = shell.parse(text)
-        for command in self.line.commands:
-            self.command(command)
+        for finding in reversed(findings):
+            self.finding.names += finding.names
+            self.finding.reasons.update(finding.reasons)
         if self.line.control or any(command.depth for command in self.line.commands):
             self.finding.add("group")
 
     def matches(self, words):
         joined = " ".join(words)
-        return bool(joined) and any(entry.fullmatch(joined) for entry in self.entries)
+        return bool(joined) and any(covers(entry, joined) for entry in self.entries)
 
-    def command(self, command):
+    def command(self, command, feeds=False):
+        """feeds: an excluded command reads the output of this one."""
         found, words = self.finding, list(command.words)
         for operator, target in command.redirects:
             if not (operator in (">&", "<&") and target.raw.isdigit()):
-                found.add("redirect", operator + (" " + target.raw if len(target.raw) < 40 else ""))
+                key = "input" if operator in INPUT and target.text != "/dev/null" else "redirect"
+                found.add(key, operator + (" " + target.raw if len(target.raw) < 40 else ""))
         for word in words + [target for _, target in command.redirects]:
             if any(mark in word.raw for mark in shell.SUBSTITUTIONS + ("`",)):
                 found.add("substitution")
-            if BRACES.search(word.bare):
-                found.add("braces", BRACES.search(word.bare).group(0))
-            if word.bare.startswith("="):
+            braces = next((part for part in BRACES.findall(word.bare) if "," in part or ".." in part), None)
+            if braces:
+                found.add("braces", braces.replace("\0", "…"))
+            if EQUALS.match(word.raw):
                 found.add("equals", word.raw)
             if word.ansi:
                 found.add("ansi")
@@ -114,6 +160,8 @@ class Analysis:
         name = self.excluded_name(words)
         if name:
             found.names.append(name)
+        elif feeds:
+            found.add("input", words[0].text + " |")
         else:
             found.add("other", words[0].text)
 
@@ -124,7 +172,8 @@ class Analysis:
             assignment = ASSIGNMENT.fullmatch(words[0].raw)
             name = os.path.basename(words[0].text)
             if assignment:
-                if assignment.group(1) not in HARMLESS_VARIABLES or not PLAIN_VALUE.fullmatch(assignment.group(2)):
+                harmless = HARMLESS_VARIABLES.get(assignment.group(1))
+                if not harmless or not re.fullmatch(harmless, assignment.group(2)):
                     found.add("variable", assignment.group(1) + "=")
                 words = words[1:]
             elif name in SHELLS:
@@ -136,6 +185,8 @@ class Analysis:
                 for command in commands[1:]:
                     self.command(command)
                 return self.unwrap(commands[0].words) if commands else []
+            elif name == "caffeinate" and self.matches([word.raw for word in words]):
+                break   # Claude Code knows nothing special about it, so an entry can be about it as about any command
             elif name in TRANSPARENT or name in OPAQUE:
                 if name in OPAQUE:
                     found.add("wrapper", name)
@@ -153,17 +204,20 @@ class Analysis:
         """The command as it is known to the exclusion list, or None when no entry is about it."""
         found, raw, text = self.finding, [word.raw for word in words], [word.text for word in words]
         name = text[0]
-        if text[0] == "git":
-            index = 1
+        if name == "git":
+            index, rest, stays = 1, ["git"], []
             while index < len(text) and text[index].startswith("-"):
                 option, joined, _ = text[index].partition("=")
-                size = 2 if GIT_STAYS.get(option) and not joined else 1
-                if option in GIT_STAYS:
-                    rest = text[:1] + text[index + size:]
-                    if self.matches(raw) or self.matches(rest):
-                        found.add("git", option)
-                        return "git"
-                index += size
+                takes_value, reason = GIT_STAYS.get(option, (False, None))
+                if reason:
+                    stays.append((reason, option))
+                else:
+                    rest.append(text[index])
+                index += 2 if takes_value and not joined else 1
+            if stays and (self.matches(raw) or self.matches(rest + text[index:])):
+                for reason, option in stays:
+                    found.add(reason, option)
+                return name
         if self.matches(raw):
             return name
         if self.matches(text):
@@ -204,22 +258,29 @@ SYMPTOMS = re.compile(
     r"|not logged in|unauthorized|\b40[134]\b", re.I)
 
 
-def describe(finding, happened):
+def describe(finding, happened, subagent):
     names = ", ".join("`%s`" % name for name in dict.fromkeys(finding.names))
-    causes = [REASONS[key][0].format(detail=detail) for key, detail in finding.reasons[:3]]
-    fixes = [REASONS[key][1] for key, _ in finding.reasons[:3]]
-    return "%s is in sandbox.excludedCommands, but this call %s the sandbox because it %s. To run it outside: %s." % (
-        names, happened, "; and ".join(causes), "; ".join(fixes))
+    details = {}
+    for key, detail in finding.reasons:
+        details.setdefault(key, []).append(detail)
+    causes = [REASONS[key][0].format(detail="`, `".join(found[:3] + ["…"] * (len(found) > 3)))
+              for key, found in details.items()]
+    fixes = [(subagent and SUBAGENT.get(key)) or REASONS[key][1] for key in details]
+    text = "%s is in sandbox.excludedCommands, but this call %s the sandbox because it %s. " % (
+        names, happened, "; and ".join(causes))
+    if len(fixes) == 1:
+        return text + "To run it outside, %s." % fixes[0]
+    return text + "To run it outside, change all of these: " + " ".join("(%d) %s." % each for each in enumerate(fixes, 1))
 
 
-def explain(finding):
-    return describe(finding, "ran inside") + (
+def explain(finding, subagent=False):
+    return describe(finding, "ran inside", subagent) + (
         " If the error is about the network, credentials, a socket or permissions, the sandbox is the likely cause, not "
         "the command.")
 
 
-def refuse(finding):
-    return describe(finding, "would run inside")
+def refuse(finding, subagent=False):
+    return describe(finding, "would run inside", subagent)
 
 
 def tmpdir_note(inside):

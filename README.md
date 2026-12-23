@@ -32,6 +32,7 @@ With `"excludedCommands": ["docker *"]`, `docker ps` leaves the sandbox. All of 
 docker ps > out.txt                   a redirection (2>&1 is fine)
 docker ps | head                      head is not excluded
 cd app && docker ps                   a cd in the same call
+docker exec -i db psql < dump.sql     a redirection too, and so is `cat dump.sql | docker …`
 DOCKER_HOST=x docker ps               most variables in front of the command
 docker inspect $(docker ps -q)        a substitution, even when all of it is excluded
 (docker ps)                           a subshell, a loop, an if
@@ -39,7 +40,8 @@ git -C app push                       an option before the git subcommand, with 
 ```
 
 The command then fails with its own error: the daemon is not running, the certificate is not valid, a password is
-needed. The sandbox is not mentioned. See
+needed. Nothing says that the exclusion did not apply, or why. (On macOS, recent versions do list some of what the sandbox
+blocked.) See
 [#95532](https://github.com/anthropics/claude-code/issues/95532),
 [#95455](https://github.com/anthropics/claude-code/issues/95455) and
 [#103677](https://github.com/anthropics/claude-code/issues/103677).
@@ -47,7 +49,10 @@ needed. The sandbox is not mentioned. See
 When such a call fails, or succeeds with output that looks like a sandbox error, Claude gets a note:
 
 > `docker` is in sandbox.excludedCommands, but this call ran inside the sandbox because it redirects with `> out.txt`.
-> To run it outside: drop the redirection (`2>&1` is fine) and write the file in another call.
+> To run it outside, drop the redirection (`2>&1` is fine) and write the file in another call.
+
+For some calls there is no other form: a command that only reads stdin, or git in a folder outside the project. The note
+says so.
 
 The call is not blocked, because many of them work inside the sandbox. If yours never do, set `exclusion_hint` to
 `refuse` and the call is stopped before it runs, with the same note.
@@ -98,7 +103,7 @@ Set them with `/plugin`, or on install with `--config exclusion_hint=refuse`.
   off or on, the note about failure 1 can be missing or wrong: set `exclusion_hint` to `off` there.
 - When it is not sure how a command line reads, it says nothing. `case`, functions and a command name that comes from a
   variable are among those.
-- Each Bash call starts two short Python processes: about 40 ms in total on a laptop, 80 ms on a busy server.
+- Each Bash call starts two short Python processes: 40 to 100 ms in total, depending on the machine and its Python.
 - The cleanup sees the sessions and sandboxes that `/proc` shows to your user. If the same project is open both in a container
   and outside it, or by two users, set `leftover_cleanup` to `false`.
 - It does not clean your home folder, the additional directories, or files for paths in your own `Edit(...)` deny rules, such
@@ -108,12 +113,13 @@ Set them with `/plugin`, or on install with `--config exclusion_hint=refuse`.
 ## Measuring again
 
 The rules come from running Claude Code, not from its documentation. `measure/fake_api.py` stands in for the API and makes
-Claude Code run an exact list of commands: no model, no key, no cost. The tables in `measure/results` say, for about 380
+Claude Code run an exact list of commands: no model, no key, no cost. The tables in `measure/results` say, for about 550
 ways of writing a command, whether it ran inside or outside the sandbox, and the unit tests hold the hook to them.
 
 ```
 python3 -m unittest discover -s tests -t .   # the hooks against the recorded tables
 python3 measure/exclusions.py --update       # measure the table again with your Claude Code, and print what changed
+python3 measure/exclusions.py --add 'git x'  # add a shape to the table, with git and a command called probe excluded
 python3 measure/plugin.py                    # install the plugin in a throwaway configuration and run real sessions
 python3 measure/sessions.py worktree         # failure 2 without the plugin (`leftovers` for failure 3)
 ```

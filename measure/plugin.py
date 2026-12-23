@@ -20,7 +20,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import exclusions  # noqa: E402
-from fake_api import FakeApi  # noqa: E402
+from fake_api import SUBAGENT, FakeApi  # noqa: E402
 from sessions import Project, bash  # noqa: E402
 
 REPOSITORY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -51,7 +51,7 @@ class Installed(Project):
         subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm",
                         "fetch"], check=True)
         config = {"sandbox": {"enabled": True, "failIfUnavailable": True, "excludedCommands": ["fetch *"]},
-                  "permissions": {"allow": ["Bash", "EnterWorktree", "ExitWorktree"]}}
+                  "permissions": {"allow": ["Bash", "Agent", "EnterWorktree", "ExitWorktree"]}}
         if additional:
             config["permissions"]["additionalDirectories"] = [self.base]
         if linked_claude:
@@ -80,9 +80,14 @@ class Installed(Project):
             cwd=self.root, env=self.environment(api), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT)
 
-    def play(self, calls, extra=()):
+    def play(self, calls, extra=(), in_subagent=False):
         """[(command or tool, all the text the model got back, failed)]"""
-        api, output = self.session(self.claude, calls, extra)
+        if in_subagent:
+            api = FakeApi(calls)
+            output = self.session(self.claude, [SUBAGENT], extra, subagent=api)[1]
+            api.close()
+        else:
+            api, output = self.session(self.claude, calls, extra)
         rows = []
         for index, (tool, given) in enumerate(calls):
             text, failed = api.results.get(index, ("(not run) " + output[-1500:], True))
@@ -99,7 +104,8 @@ def explain(claude):
     try:
         rows = project.play([
             bash("fetch a"), bash("fetch a > out.txt"), bash("cd bin && fetch b"), bash("cd bin"), bash("fetch b"),
-            bash("fetch a | cat; echo x509: certificate"), bash("grep nothing-here bin/none"), bash("fetch a && fetch b")])
+            bash("fetch a | cat; echo x509: certificate"), bash("grep nothing-here bin/none"), bash("fetch a && fetch b"),
+            bash("cd %s" % project.base), bash("pwd")])
         return rows, [
             ("an excluded command alone leaves the sandbox, no note", "fetched a" in rows[0][1] and NOTE not in rows[0][1]),
             ("a redirection fails and is explained", rows[1][2] and NOTE in rows[1][1] and "> out.txt" in rows[1][1]),
@@ -107,7 +113,21 @@ def explain(claude):
             ("the form it suggests works", "fetched b" in rows[4][1] and not rows[4][2]),
             ("a failure hidden by a pipe is explained", not rows[5][2] and NOTE in rows[5][1]),
             ("a failure of another command gets no note", rows[6][2] and NOTE not in rows[6][1]),
-            ("`a && b`, both excluded, gets no note", "fetched b" in rows[7][1] and NOTE not in rows[7][1])]
+            ("`a && b`, both excluded, gets no note", "fetched b" in rows[7][1] and NOTE not in rows[7][1]),
+            ("as the note says, a `cd` out of the project does not carry over", rows[9][1].startswith(project.root))]
+    finally:
+        project.remove()
+
+
+def subagent(claude):
+    """in a subagent a `cd` does not carry over, so the explanation does not suggest it"""
+    project = Installed(claude)
+    try:
+        rows = project.play([bash("cd bin && fetch a"), bash("cd bin"), bash("pwd"), bash("fetch a")], in_subagent=True)
+        return rows, [
+            ("`cd` in the call fails and is explained", rows[0][2] and NOTE in rows[0][1] and "in a subagent" in rows[0][1]),
+            ("a `cd` in an earlier call does not carry over", rows[2][1].split("\n")[0].strip() == project.root),
+            ("an excluded command alone leaves the sandbox", "fetched a" in rows[3][1])]
     finally:
         project.remove()
 
@@ -274,7 +294,7 @@ def live(claude, sessions_seen, linked_claude=False):
         project.remove()
 
 
-CASES = {"explain": explain, "refuse": refuse, "off": off,
+CASES = {"explain": explain, "subagent": subagent, "refuse": refuse, "off": off,
          "recovery-tool": lambda claude: recovery(claude, "tool", "main"),
          "recovery-flag": lambda claude: recovery(claude, "flag", "main"),
          "recovery-other": lambda claude: recovery(claude, "flag", "other")}

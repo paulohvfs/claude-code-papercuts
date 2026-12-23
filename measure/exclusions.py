@@ -6,6 +6,7 @@ Bash call per shape, and prints whether each ran inside or outside the sandbox.
 
     python3 measure/exclusions.py [--show] [shape ...]   print where each shape ran
     python3 measure/exclusions.py --update               measure the table in results/ again and print what changed
+    python3 measure/exclusions.py --add shape ...        measure these shapes and add them to that table
 """
 import argparse
 import concurrent.futures
@@ -258,24 +259,45 @@ def measure(claude, shapes, jobs, excluded=None):
     return rows
 
 
-def update(claude, version, jobs):
-    """Measure every shape of this platform's table again. The unit tests check the hook against the new table."""
+def update(claude, version, jobs, added=(), excluded=None):
+    """Measure every shape of this platform's table again, or only add shapes to it.
+
+    The unit tests check the hook against the new table."""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results",
                         "%s.json" % {"darwin": "macos"}.get(sys.platform, sys.platform))
     with open(path, encoding="utf-8") as handle:
         table = json.load(handle)
+    groups = table["groups"]
+    if added:
+        excluded = excluded or settings()["sandbox"]["excludedCommands"]
+        group = next((group for group in groups if group["excluded"] == excluded), None)
+        if not group:
+            group = {"excluded": excluded, "shapes": {}}
+            table["groups"].append(group)
+        group["shapes"].update({shape: group["shapes"].get(shape) for shape in added})
+        groups = [{"excluded": excluded, "shapes": added}]
     print("%s -> %s" % (table["claude_code"], version))
+    parts = []   # one session each
+    for group in groups:
+        shapes = list(group["shapes"])
+        parts += [(group["excluded"], shapes[start:start + 50]) for start in range(0, len(shapes), 50)]
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        measured = list(pool.map(lambda part: measure(claude, part[1], 1, part[0]), parts))
     unknown = 0
-    for group in table["groups"]:
-        for row in measure(claude, list(group["shapes"]), jobs, group["excluded"]):
-            before = group["shapes"][row["shape"]]
+    for (excluded, _), rows in zip(parts, measured):
+        known = next(group["shapes"] for group in table["groups"] if group["excluded"] == excluded)
+        for row in rows:
+            before = known[row["shape"]]
             if row["where"] != before:
                 unknown += row["where"] == "?"
-                print("%s -> %s  %s  with %s" % (before, row["where"], json.dumps(row["shape"]), group["excluded"]))
-            group["shapes"][row["shape"]] = row["where"]
+                print("%s -> %s  %s  with %s" % (before or "new", row["where"], json.dumps(row["shape"]), excluded))
+            known[row["shape"]] = row["where"]
     if unknown:
         raise SystemExit("%d shapes could not be measured; the table was not changed" % unknown)
-    table["claude_code"] = version
+    if not added:
+        table["claude_code"] = version
+    elif version != table["claude_code"]:
+        raise SystemExit("the table is of another version: run --update first; the table was not changed")
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(json.dumps(table, indent=1, ensure_ascii=False) + "\n")
 
@@ -286,14 +308,15 @@ def main():
     parser.add_argument("--jobs", type=int, default=3, help="sessions to run at the same time (default 3)")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--update", action="store_true", help="measure the table of this platform again")
+    parser.add_argument("--add", action="store_true", help="add the shapes to the table of this platform")
     parser.add_argument("--show", action="store_true", help="print the raw result of each call")
     parser.add_argument("--exclude", action="append", help="excludedCommands entry to use instead of `probe *`, `git *`")
     parser.add_argument("shapes", nargs="*", help="shapes to measure instead of the built-in list")
     options = parser.parse_args()
     shapes = [s.replace("\\n", "\n").replace("\\\\", "\\") for s in options.shapes or SHAPES]
     version = subprocess.run([options.claude, "--version"], capture_output=True, text=True).stdout.strip()
-    if options.update:
-        return update(options.claude, version.split(" ")[0], max(1, options.jobs))
+    if options.update or options.add:
+        return update(options.claude, version.split(" ")[0], max(1, options.jobs), shapes if options.add else (), options.exclude)
     rows = measure(options.claude, shapes, max(1, options.jobs), options.exclude)
     if options.json:
         print(json.dumps({"version": version, "platform": sys.platform, "rows": rows}, indent=1))

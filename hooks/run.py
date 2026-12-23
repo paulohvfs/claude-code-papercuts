@@ -28,7 +28,7 @@ def before(event, settings, text):
         return
     finding, tmpdir = exclusions.analyse(text, settings().excluded_commands())
     if finding:
-        deny(exclusions.refuse(finding))
+        deny(exclusions.refuse(finding, bool(event.get("agent_id"))))
     elif tmpdir:
         deny(exclusions.tmpdir_note(sandbox_tmpdir()))
 
@@ -54,7 +54,7 @@ def after(event, settings, text):
         return
     finding, tmpdir = exclusions.analyse(text, settings().excluded_commands())
     if finding and worth_it:
-        answer(name, additionalContext=exclusions.explain(finding))
+        answer(name, additionalContext=exclusions.explain(finding, bool(event.get("agent_id"))))
     elif tmpdir:
         answer(name, additionalContext=exclusions.tmpdir_note(sandbox_tmpdir()))
 

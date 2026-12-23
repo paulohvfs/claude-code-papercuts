@@ -14,13 +14,18 @@ def text_of(content):
     return "\n".join(block.get("text", "") for block in content or [] if isinstance(block, dict))
 
 
+SUBAGENT = ("Agent", {"description": "scripted", "prompt": "run the scripted calls", "subagent_type": "general-purpose"})
+
+
 class FakeApi:
     """calls: [(tool name, input)]. results[i] is what Claude Code answered to calls[i].
 
-    after: called with the index of a call when its result arrives, before the next call is sent."""
+    after: called with the index of a call when its result arrives, before the next call is sent.
+    subagent: another FakeApi, with the calls of the subagent that the call SUBAGENT starts."""
 
-    def __init__(self, calls, after=None):
+    def __init__(self, calls, after=None, subagent=None):
         self.calls, self.results, self.extras, self.after = calls, {}, {}, after
+        self.subagent = subagent
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -66,6 +71,8 @@ class FakeApi:
         names = {tool.get("name") for tool in body.get("tools") or []}
         if "Bash" not in names:
             return reply_message(body, [{"type": "text", "text": "ok"}], "end_turn")
+        if self.subagent and SUBAGENT[1]["prompt"] in text_of(body["messages"][0].get("content")):
+            return self.subagent.answer(body)
         done = 0
         for message in body.get("messages") or []:
             if not isinstance(message.get("content"), list):

@@ -333,7 +333,150 @@
     "probe \\`a\\`": "inside",
     "probe a ; probe '$(b)'": "inside",
     "! cd . ; probe a": "inside",
-    "git -C . where; probe a": "inside"
+    "git -C . where; probe a": "inside",
+    "LC_ALL=C probe a": "outside",
+    "LC_ALL=C.UTF-8 probe a": "outside",
+    "LC_ALL=C.utf8 probe a": "outside",
+    "LC_ALL=POSIX probe a": "outside",
+    "LC_ALL=en_US probe a": "inside",
+    "LC_ALL=en_US.UTF-8 probe a": "outside",
+    "LC_ALL=pt_BR.utf8 probe a": "outside",
+    "LC_ALL=de_DE@euro probe a": "inside",
+    "LC_ALL=de_DE.ISO-8859-15@euro probe a": "inside",
+    "LC_ALL=en probe a": "inside",
+    "LC_ALL=c probe a": "outside",
+    "LC_ALL= probe a": "inside",
+    "LC_ALL='C' probe a": "inside",
+    "LC_ALL=C.UTF-8 LANG=C probe a": "outside",
+    "LC_CTYPE=C probe a": "outside",
+    "LC_CTYPE=C.UTF-8 probe a": "outside",
+    "LC_CTYPE=en_US.UTF-8 probe a": "outside",
+    "LC_CTYPE=UTF-8 probe a": "outside",
+    "LC_ALL=UTF-8 probe a": "outside",
+    "LC_ALL=en-US probe a": "inside",
+    "LC_ALL=en_us.utf-8 probe a": "outside",
+    "LC_ALL=C.ISO8859-1 probe a": "inside",
+    "LC_ALL=sr_RS.UTF-8@latin probe a": "outside",
+    "LC_NUMERIC=C probe a": "inside",
+    "LC_COLLATE=C probe a": "inside",
+    "LC_MESSAGES=C probe a": "inside",
+    "LANG='C' probe a": "inside",
+    "LANG=\"C\" probe a": "inside",
+    "LANG=$LANG probe a": "inside",
+    "COLUMNS=200 probe a": "outside",
+    "COLUMNS=0 probe a": "outside",
+    "COLUMNS=99999 probe a": "outside",
+    "COLUMNS=100000 probe a": "outside",
+    "COLUMNS=1234567890 probe a": "outside",
+    "COLUMNS= probe a": "inside",
+    "COLUMNS=-1 probe a": "inside",
+    "COLUMNS=1.5 probe a": "inside",
+    "COLUMNS=\"200\" probe a": "inside",
+    "LINES=50 probe a": "outside",
+    "LINES=0 probe a": "outside",
+    "LINES=123456 probe a": "outside",
+    "DEBIAN_FRONTEND=noninteractive probe a": "outside",
+    "DEBIAN_FRONTEND=x probe a": "outside",
+    "DEBIAN_FRONTEND= probe a": "outside",
+    "LSCOLORS=x probe a": "outside",
+    "LSCOLORS=ExFxBxDxCxegedabagacad probe a": "outside",
+    "probe ${HOME:-a,b}": "outside",
+    "probe ${HOME:-a..b}": "outside",
+    "probe ${HOME%,*}": "outside",
+    "probe ${HOME##*,}": "outside",
+    "probe ${HOME//,/x}": "outside",
+    "probe x${HOME/x,/a}y": "outside",
+    "probe {${HOME:-a,b}}": "inside",
+    "probe {${HOME},b}": "inside",
+    "probe {a,$HOME}": "inside",
+    "probe {${HOME}..b}": "inside",
+    "probe ${HOME}{a,b}": "inside",
+    "probe ${HOME}/{a,b}": "inside",
+    "probe {a,b": "inside",
+    "probe {,}": "inside",
+    "probe {a,}": "inside",
+    "probe {1..3}": "inside",
+    "probe {a..}": "inside",
+    "probe {..}": "inside",
+    "probe {a,{b,c}}": "inside",
+    "probe {{a,b}": "inside",
+    "probe {a{b,c}": "inside",
+    "probe {\"a\",b}": "inside",
+    "probe {\"a,b\"}": "inside",
+    "probe {'a',\"b\"}": "inside",
+    "probe {a\\,b}": "inside",
+    "probe {a,b\\}": "inside",
+    "probe {a\" \"b,c}": "inside",
+    "probe stash@{0}": "outside",
+    "probe HEAD@{1}": "outside",
+    "probe a@{u}..b": "outside",
+    "probe ==": "outside",
+    "probe a == b": "outside",
+    "probe ===": "outside",
+    "probe =~ x": "outside",
+    "probe =1": "outside",
+    "probe =/x": "outside",
+    "probe =./x": "outside",
+    "probe =-x": "outside",
+    "probe =~/x": "outside",
+    "probe =''": "outside",
+    "probe =\"\"": "outside",
+    "probe =''a": "inside",
+    "probe =\\x": "outside",
+    "probe =a/b": "inside",
+    "probe =_x": "inside",
+    "probe =A1": "inside",
+    "probe =$HOME": "inside",
+    "probe =${HOME}": "inside",
+    "probe =$1": "inside",
+    "probe ='b'": "inside",
+    "probe =\"b\"": "inside",
+    "probe =\"$HOME\"": "inside",
+    "probe ='1'": "outside",
+    "probe =1a": "outside",
+    "probe ==a": "outside",
+    "probe =.": "outside",
+    "probe a <> in.txt": "inside",
+    "probe a <<EOF\n$HOME\nEOF": "inside",
+    "probe a <&-": "inside",
+    "probe a <&2": "outside",
+    "probe a 0</dev/null": "inside",
+    "git -c a.b=c -C . where": "inside",
+    "git --config-env a.b=HOME where": "inside",
+    "probe a = b": "inside",
+    "probe = b": "inside",
+    "probe =$": "inside",
+    "probe a \"=\"": "outside",
+    "probe ''=": "outside",
+    "probe =\"\"a": "inside",
+    "probe =''''a": "inside",
+    "probe a=": "outside",
+    "probe = = x": "inside",
+    "probe {a..b": "inside",
+    "probe {a..b,c}": "inside",
+    "probe a{b}c": "outside",
+    "DEBIAN_FRONTEND=\"x\" probe a": "inside",
+    "LSCOLORS=a,b probe a": "outside",
+    "LC_ALL=C.UTF-8@x probe a": "outside",
+    "LC_ALL=@utf8 probe a": "inside",
+    "LC_ALL=.utf8 probe a": "inside",
+    "LC_ALL=a-b.utf8 probe a": "outside",
+    "LC_ALL=xutf8 probe a": "inside",
+    "LC_ALL=utf8 probe a": "outside",
+    "LC_ALL=x.utf-8x probe a": "inside",
+    "LC_ALL=en_US.UTF8 probe a": "outside",
+    "COLUMNS=0x10 probe a": "inside",
+    "probe ='$x'": "outside",
+    "probe =\"\\$x\"": "outside",
+    "probe =$'a'": "inside",
+    "probe {\"a\"}": "inside",
+    "probe {'a'}": "inside",
+    "probe a{\"b\"": "inside",
+    "FOO=1 BAR=2 NODE_ENV=x probe a": "inside",
+    "git -c a.b=c -C . --no-pager where": "inside",
+    "cat in.txt | probe a": "inside",
+    "echo x | cat | probe a": "inside",
+    "echo x | probe a | cat": "inside"
    }
   },
   {
@@ -367,7 +510,9 @@
     "timeout 5 probe a b": "outside",
     "probe  a b": "outside",
     "probe 'a' b": "inside",
-    "probe \"a\" b": "inside"
+    "probe \"a\" b": "inside",
+    "probe a  b": "outside",
+    "\"probe\" a b": "inside"
    }
   },
   {
@@ -393,7 +538,8 @@
     "FOO=1 probe a": "inside",
     "probe $(echo a)": "inside",
     "env probe a": "outside",
-    "(probe a)": "inside"
+    "(probe a)": "inside",
+    "caffeinate -i probe a": "outside"
    }
   },
   {
@@ -459,6 +605,131 @@
    "shapes": {
     "env probe a": "inside",
     "env FOO=1 probe a": "inside"
+   }
+  },
+  {
+   "excluded": [
+    "probe compose * up *"
+   ],
+   "shapes": {
+    "probe compose web up": "inside",
+    "probe compose web up -d": "outside",
+    "probe compose web up > x": "inside",
+    "probe compose  web up -d": "outside"
+   }
+  },
+  {
+   "excluded": [
+    "probe *:*"
+   ],
+   "shapes": {
+    "probe a": "inside",
+    "probe a:b": "inside",
+    "probe a:b c": "inside",
+    "probe * x": "outside",
+    "probe '*' x": "inside",
+    "probe *": "outside"
+   }
+  },
+  {
+   "excluded": [
+    "probe * *"
+   ],
+   "shapes": {
+    "probe": "inside",
+    "probe a": "inside",
+    "probe a b": "outside"
+   }
+  },
+  {
+   "excluded": [
+    "probe **"
+   ],
+   "shapes": {
+    "probe": "inside",
+    "probe a": "outside"
+   }
+  },
+  {
+   "excluded": [
+    "*probe *"
+   ],
+   "shapes": {
+    "probe": "inside",
+    "probe a": "outside"
+   }
+  },
+  {
+   "excluded": [
+    "*:*"
+   ],
+   "shapes": {
+    "probe": "inside",
+    "probe a": "inside"
+   }
+  },
+  {
+   "excluded": [
+    "probe a:*"
+   ],
+   "shapes": {
+    "probe a": "outside",
+    "probe a b": "outside",
+    "probe ab": "inside"
+   }
+  },
+  {
+   "excluded": [
+    " probe a"
+   ],
+   "shapes": {
+    "probe a": "inside"
+   }
+  },
+  {
+   "excluded": [
+    "probe a "
+   ],
+   "shapes": {
+    "probe a": "inside",
+    "probe a b": "inside"
+   }
+  },
+  {
+   "excluded": [
+    "probe  a *"
+   ],
+   "shapes": {
+    "probe a": "outside",
+    "probe  a b": "outside"
+   }
+  },
+  {
+   "excluded": [
+    "git -C *"
+   ],
+   "shapes": {
+    "git -C . where": "inside",
+    "git where": "inside"
+   }
+  },
+  {
+   "excluded": [
+    "probe *",
+    "caffeinate *"
+   ],
+   "shapes": {
+    "caffeinate probe a": "outside",
+    "caffeinate -i probe a": "outside",
+    "caffeinate -i probe a > x": "inside"
+   }
+  },
+  {
+   "excluded": [
+    "* probe a"
+   ],
+   "shapes": {
+    "caffeinate -i probe a": "outside"
    }
   }
  ]

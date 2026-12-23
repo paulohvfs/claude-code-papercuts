@@ -54,6 +54,12 @@ class HookTest(unittest.TestCase):
         self.assertIsNone(self.failed("docker ps | head", is_interrupt=True))
         self.assertIsNone(self.failed("docker ps | head", tool_input={"dangerouslyDisableSandbox": True}))
 
+    def test_a_subagent_gets_its_own_advice(self):
+        self.assertIn("carries over only", self.failed("cd x && docker ps")["additionalContext"])
+        self.assertIn("in a subagent", self.failed("cd x && docker ps", agent_id="a1")["additionalContext"])
+        answer = self.run_hook("PreToolUse", "cd x && docker ps", options={"exclusion_hint": "refuse"}, agent_id="a1")
+        self.assertIn("in a subagent", answer["permissionDecisionReason"])
+
     def test_explains_a_failure_hidden_by_a_pipe(self):
         hidden = {"stdout": "", "stderr": "Cannot connect to the Docker daemon"}
         self.assertIsNotNone(self.run_hook("PostToolUse", "docker ps | head", tool_response=hidden))

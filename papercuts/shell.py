@@ -11,10 +11,11 @@ CLOSERS = {"}", "fi", "done"}
 LOOPS = {"for", "select"}   # the words up to `do` are a list, not a command
 UNSUPPORTED = {"case", "function", "coproc"}
 SUBSTITUTIONS = ("$(", "<(", ">(")
+ORDINARY = re.compile(r"[^\s\\'\"`$;&|<>()#]+")   # a run of characters that mean nothing to the shell on their own
 
 
 class Word:
-    """raw: as written. text: without its quotes. bare: raw with every quoted part blanked out.
+    """raw: as written. text: without its quotes. bare: raw with every quoted part, ${...} and $(...) blanked out.
     live: raw with only the parts the shell never expands blanked out (single quotes, backslash escapes)."""
 
     def __init__(self):
@@ -29,9 +30,9 @@ class Word:
 
 
 class Command:
-    def __init__(self, depth, before):
+    def __init__(self, depth):
         self.words, self.redirects = [], []   # redirects: [(operator, target Word)]
-        self.depth, self.before, self.after = depth, before, ""
+        self.depth, self.after = depth, ""   # after: the separator that follows it
         self.nested = False   # inside $(...), <(...) or backquotes
 
 
@@ -55,8 +56,8 @@ class Reader:
     def line(self):
         line, inner = Line(), []
         self.inner = inner
-        depth, before, word, pending = 0, "", None, []
-        command, redirect, test, listing = Command(0, ""), None, False, False
+        depth, word, pending = 0, None, []
+        command, redirect, test, listing = Command(0), None, False, False
         text = self.text
 
         def end_word():
@@ -88,15 +89,15 @@ class Reader:
                 test = False
 
         def end_command(separator):
-            nonlocal command, before, listing
+            nonlocal command, listing
             end_word()
             if redirect:
                 raise ValueError("redirection without a target")
             command.after = separator
             if command.words or command.redirects:
                 line.commands.append(command)
-            before, listing = separator, False
-            command = Command(depth, before)
+            listing = False
+            command = Command(depth)
 
         while self.pos < len(text):
             char = text[self.pos]
@@ -156,8 +157,9 @@ class Reader:
                     del pending[:]
             else:
                 word = word or Word()
-                word.add(char)
-                self.pos += 1
+                run = ORDINARY.match(text, self.pos)
+                word.add(run.group() if run else char)
+                self.pos += len(run.group()) if run else 1
         end_command("")
         if depth or pending or test:
             raise ValueError("unterminated command")
@@ -208,7 +210,7 @@ class Reader:
             word.live += live + '"'
         elif self.starts("$(", "<(", ">(", "`", "${"):
             self.expansion()
-            word.add(text[start:self.pos])
+            word.add(text[start:self.pos], quoted=True)
         else:
             word.add(char)
             self.pos += 1

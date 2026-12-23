@@ -2,15 +2,19 @@
 import glob
 import json
 import os
+import time
 import unittest
 
 from papercuts import exclusions
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# Shapes that stay in the sandbox and that the hook says nothing about: a command name that comes from a variable, and
-# syntax the reader does not take on. Silence is the safe side, so they are listed only to notice a change.
+# Shapes that stay in the sandbox and that the hook says nothing about: a command name that comes from a variable, a brace
+# that is not an expansion, and syntax the reader does not take on. Silence is the safe side, so they are listed only to
+# notice a change.
 SILENT = {'"$PROBE_BIN" a', "$PROBE_BIN a", "P=probe; $P a", "time -p probe a", "stdbuf -o L probe a", "probe a \\",
-          "case x in x) probe a;; esac", "f() { probe a; }; f", "((1)) && probe a"}
+          "case x in x) probe a;; esac", "f() { probe a; }; f", "((1)) && probe a",
+          "probe {a,b", "probe {a..b", "probe {a,b\\}", "probe {a\\,b}", 'probe {"a,b"}', 'probe {"a"}', "probe {'a'}",
+          'probe a{"b"', "probe {${HOME:-a,b}}"}
 
 
 def analyse(text, *entries):
@@ -33,7 +37,7 @@ class MeasuredTest(unittest.TestCase):
                     count += 1
                     with self.subTest(platform=platform, excluded=excluded, shape=shape):
                         self.assertIsNone(analyse(shape, *excluded)[0])
-        self.assertGreater(count, 250)
+        self.assertGreater(count, 350)
 
     def test_explains_every_other_shape_with_the_usual_entries(self):
         for platform, excluded, shapes in self.groups():
@@ -50,8 +54,14 @@ class ReasonsTest(unittest.TestCase):
             "probe a | head -5": ("other", "head"),
             "probe a > out.txt": ("redirect", "> out.txt"),
             "probe a 2>/dev/null": ("redirect", "> /dev/null"),
-            "git -C /x push": ("git", "-C"),
-            "git --git-dir=/x push": ("git", "--git-dir"),
+            "git -C /x push": ("git-folder", "-C"),
+            "git --git-dir=/x push": ("git-folder", "--git-dir"),
+            "git --no-pager -c a=b -C /x log": ("git-option", "-c"),
+            "probe -f - < in.sql": ("input", "< in.sql"),
+            "probe a < /dev/null": ("redirect", "< /dev/null"),
+            "probe <<'EOF'\nx\nEOF": ("input", "<< 'EOF'"),
+            "cat in.sql | sort | probe": ("input", "cat |"),
+            "cat a; cat b | probe | head": ("other", "head"),
             "AWS_PROFILE=x probe a": ("variable", "AWS_PROFILE="),
             "sudo probe a": ("wrapper", "sudo"),
             "bash -lc 'probe a'": ("wrapper", "bash -c"),
@@ -63,6 +73,41 @@ class ReasonsTest(unittest.TestCase):
         }.items():
             with self.subTest(text=text):
                 self.assertIn(reason, analyse(text)[0].reasons)
+
+    def test_only_what_feeds_the_command_is_its_input(self):
+        self.assertEqual(list(analyse("cat a; cat b | probe | head")[0].reasons),
+                         [("other", "cat"), ("input", "cat |"), ("other", "head")])
+
+    def test_every_reason_is_given_at_once(self):
+        """fixing what the note says has to be enough"""
+        text = "cd x && FOO=1 BAR=2 probe {a,b} > y | head"
+        message = exclusions.explain(analyse(text)[0])
+        for detail in ("`cd`", "`FOO=`, `BAR=`", "`{a,b}`", "`> y`", "`head`", "(5)"):
+            self.assertIn(detail, message)
+        message = exclusions.explain(analyse("a; b; c; d; e; probe")[0])
+        self.assertIn("also runs `a`, `b`, `c`, `…`, which", message)
+        self.assertNotIn("(1)", message)
+
+    def test_a_subagent_is_not_told_to_use_cd(self):
+        for text in ("cd x && probe a", "git -C x push"):
+            finding = analyse(text)[0]
+            self.assertIn("in a call of its own first", exclusions.explain(finding))
+            for message in (exclusions.explain(finding, True), exclusions.refuse(finding, True)):
+                self.assertNotIn("in a call of its own first", message)
+                self.assertIn("does not carry over", message)
+
+    def test_the_time_grows_with_the_length_of_the_command_and_no_faster(self):
+        def cost(text):
+            started = time.process_time()
+            analyse(text, "probe *", "*probe*a*zzz*")
+            return time.process_time() - started
+
+        for name, make in {"list": lambda size: "probe {" + "src/a.js," * (size // 9), "dots": lambda size: "probe {" + "." * size,
+                           "braces": lambda size: "probe " + "{" * size, "words": lambda size: "probe a " * (size // 8),
+                           "commands": lambda size: "; ".join("c%d" % i for i in range(size // 8)) + "; probe"}.items():
+            with self.subTest(name=name):
+                short, long = (min(cost(make(size)) for _ in range(3)) for size in (20000, 80000))
+                self.assertLess(long, 10 * short)   # 4 times the text, 16 times the time when it is quadratic
 
     def test_commands_that_are_not_excluded_are_left_alone(self):
         for text in ("ls | wc -l", "cd x && make", "echo 'probe a | tail'", "npm test > log", "ssh host 'cd x; probe a'",
@@ -83,12 +128,12 @@ class ReasonsTest(unittest.TestCase):
         self.assertEqual(exclusions.analyse("probe a | b", []), (None, False))
 
     def test_messages_read_as_sentences(self):
-        for text in ("cd x && probe a | head > out", "FOO=1 probe {a,b}", "probe $'a'"):
+        for text in ("cd x && probe a | head > out", "FOO=1 probe {a,b}", "probe $'a'", "probe < x"):
             finding = analyse(text)[0]
             for message in (exclusions.explain(finding), exclusions.refuse(finding)):
                 self.assertNotIn("{detail}", message)
                 self.assertTrue(message.startswith("`probe` is in sandbox.excludedCommands"))
-                self.assertLess(len(message), 900)
+                self.assertLess(len(message), 1200)
 
 
 class EntriesTest(unittest.TestCase):
@@ -96,9 +141,11 @@ class EntriesTest(unittest.TestCase):
         for entry, text, expected in (("docker *", "docker", True), ("docker *", "docker ps", True),
                                       ("docker *", "dockerd", False), ("docker", "docker ps", False),
                                       ("docker:*", "docker ps", True), ("npm run *:e2e", "npm run web:e2e", True),
-                                      ("npm run *:e2e", "npm run web", False), ("a.b *", "axb c", False)):
+                                      ("npm run *:e2e", "npm run web", False), ("a.b *", "axb c", False),
+                                      ("a * b *", "a x b", False), ("a * b *", "a x b c", True), ("a*a", "a", False),
+                                      ("*a*b", "xaxb", True), ("*a*b", "xb", False), ("a *:*", "a b", False)):
             with self.subTest(entry=entry, text=text):
-                self.assertEqual(bool(exclusions.compile_entry(entry).fullmatch(text)), expected)
+                self.assertEqual(exclusions.covers(entry, text), expected)
 
 
 class TmpdirTest(unittest.TestCase):

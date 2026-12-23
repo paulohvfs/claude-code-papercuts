@@ -42,8 +42,8 @@ class Project:
              json.dumps(config or exclusions.settings()), "--output-format", "stream-json", "--verbose"] + list(extra),
             cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
-    def session(self, claude, calls, extra=(), config=None):
-        api = FakeApi(calls)
+    def session(self, claude, calls, extra=(), config=None, subagent=None):
+        api = FakeApi(calls, subagent=subagent)
         process = self.start(claude, api, extra, config)
         output = process.communicate(timeout=300)[0].decode("utf-8", "replace")
         api.close()
