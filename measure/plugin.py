@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Install the plugin in a throwaway configuration and check, in real sessions, that each hook does its job.
+
+    python3 measure/plugin.py [--claude PATH] [--jobs N] [--show] [case ...]
+
+The unit tests call the hook the way Claude Code is documented to. This runs Claude Code itself: the plugin comes from
+this folder's marketplace, its options are set with `claude plugin install --config`, and no model is involved.
+"""
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import exclusions  # noqa: E402
+from fake_api import FakeApi  # noqa: E402
+from sessions import Project, bash  # noqa: E402
+
+REPOSITORY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPOSITORY)
+from papercuts import leftovers  # noqa: E402
+
+FETCH = """#!/bin/sh
+# stands for a command that needs to be outside the sandbox
+if [ -e /proc/self/ns/mnt ] && [ "$(readlink /proc/self/ns/mnt)" = "$PROBE_HOST_NS" ]; then echo "fetched $*"; exit 0; fi
+if [ ! -e /proc/self/ns/mnt ] && [ -z "$SANDBOX_RUNTIME" ]; then echo "fetched $*"; exit 0; fi
+echo "connecting" >&2
+echo "error: the service is not running" >&2
+exit 7
+"""
+
+
+class Installed(Project):
+    """A project whose Claude Code has the plugin, with the sandbox configured in the user's settings.json."""
+
+    def __init__(self, claude, options=None, additional=False, seen_by_hooks=True):
+        super().__init__()
+        self.claude = claude
+        fetch = os.path.join(self.root, "bin", "fetch")
+        with open(fetch, "w") as handle:
+            handle.write(FETCH)
+        os.chmod(fetch, 0o755)
+        subprocess.run(["git", "-C", self.root, "add", "-A"], check=True)
+        subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm",
+                        "fetch"], check=True)
+        config = {"sandbox": {"enabled": True, "failIfUnavailable": True, "excludedCommands": ["fetch *"]},
+                  "permissions": {"allow": ["Bash", "EnterWorktree", "ExitWorktree"]}}
+        self.flags = {}
+        if additional:
+            extra = {"additionalDirectories": [self.base]}
+            if seen_by_hooks:
+                config["permissions"].update(extra)
+            else:   # a hook cannot see what `claude --settings` brings
+                self.flags = {"permissions": extra}
+        with open(os.path.join(self.home, "settings.json"), "w") as handle:
+            json.dump(config, handle)
+        arguments = [claude, "plugin", "install", "papercuts", "--marketplace", REPOSITORY]
+        for name, value in (options or {}).items():
+            arguments += ["--config", "%s=%s" % (name, value)]
+        api = FakeApi([])
+        done = subprocess.run(arguments, env=self.environment(api), cwd=self.root, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        api.close()
+        if done.returncode:
+            raise SystemExit("the plugin was not installed: " + done.stdout.decode("utf-8", "replace"))
+
+    def environment(self, api):
+        env = exclusions.environment(self.base, self.root, self.home, self.probe, api.url, os.devnull)
+        env["PAPERCUTS_DEBUG"] = "1"
+        return env
+
+    def start(self, claude, api, extra=(), config=None):
+        return subprocess.Popen(
+            [claude, "-p", "go", "--model", "claude-haiku-4-5", "--settings", json.dumps(self.flags), "--output-format",
+             "stream-json", "--verbose"] + list(extra),
+            cwd=self.root, env=self.environment(api), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT)
+
+    def play(self, calls, extra=()):
+        """[(command or tool, all the text the model got back, failed)]"""
+        api, output = self.session(self.claude, calls, extra)
+        rows = []
+        for index, (tool, given) in enumerate(calls):
+            text, failed = api.results.get(index, ("(not run) " + output[-1500:], True))
+            rows.append((given.get("command") or tool, "\n".join([text] + (api.extras.get(index) or [])), failed))
+        return rows
+
+
+NOTE = "sandbox.excludedCommands"
+
+
+def explain(claude):
+    """by default the call runs, and the explanation comes with its failure"""
+    project = Installed(claude)
+    try:
+        rows = project.play([
+            bash("fetch a"), bash("fetch a > out.txt"), bash("cd bin && fetch b"), bash("cd bin"), bash("fetch b"),
+            bash("fetch a | cat; echo x509: certificate"), bash("grep nothing-here bin/none"), bash("fetch a && fetch b")])
+        return rows, [
+            ("an excluded command alone leaves the sandbox, no note", "fetched a" in rows[0][1] and NOTE not in rows[0][1]),
+            ("a redirection fails and is explained", rows[1][2] and NOTE in rows[1][1] and "> out.txt" in rows[1][1]),
+            ("`cd` in the call fails and is explained", rows[2][2] and NOTE in rows[2][1] and "`cd`" in rows[2][1]),
+            ("the form it suggests works", "fetched b" in rows[4][1] and not rows[4][2]),
+            ("a failure hidden by a pipe is explained", not rows[5][2] and NOTE in rows[5][1]),
+            ("a failure of another command gets no note", rows[6][2] and NOTE not in rows[6][1]),
+            ("`a && b`, both excluded, gets no note", "fetched b" in rows[7][1] and NOTE not in rows[7][1])]
+    finally:
+        project.remove()
+
+
+def refuse(claude):
+    """exclusion_hint=refuse stops the call before it runs"""
+    project = Installed(claude, {"exclusion_hint": "refuse"})
+    try:
+        rows = project.play([bash("touch ran; fetch a"), bash("ls ran"), bash("fetch a"), bash("echo plain > out.txt")])
+        return rows, [
+            ("the call is refused", rows[0][2] and "would run inside" in rows[0][1]),
+            ("and did not run", rows[1][2]),
+            ("the plain form goes through", "fetched a" in rows[2][1]),
+            ("a call without excluded commands goes through", not rows[3][2])]
+    finally:
+        project.remove()
+
+
+def off(claude):
+    """every option turned off: no hook says anything"""
+    project = Installed(claude, {"exclusion_hint": "off", "worktree_guard": "false", "leftover_cleanup": "false"},
+                        additional=True)
+    try:
+        rows = project.play([bash("fetch a > out.txt"), bash("cd %s && pwd" % project.root), bash("pwd")],
+                            ["--worktree", "probe"])
+        return rows, [
+            ("a call that stays in the sandbox gets no note", rows[0][2] and NOTE not in rows[0][1]),
+            ("the `cd` is not refused by the plugin", "would lock it" not in rows[1][1]),
+            ("the session is locked, and nothing says how to get out", rows[2][2] and "EnterWorktree" not in rows[2][1])]
+    finally:
+        project.remove()
+
+
+ENTER = [("ToolSearch", {"query": "select:EnterWorktree,ExitWorktree", "max_results": 2}),
+         ("EnterWorktree", {"name": "probe"})]
+
+
+def guard(claude):
+    """the cd that would lock a worktree session is refused"""
+    project = Installed(claude, additional=True)
+    try:
+        rows = project.play([bash("cd %s && pwd" % project.root), bash("pwd"), bash("(cd %s && pwd)" % project.root),
+                             bash("cd bin && pwd"), bash("cd /tmp && pwd"), bash("pwd")], ["--worktree", "probe"])
+        return rows, [
+            ("the `cd` is refused", rows[0][2] and "would lock it" in rows[0][1]),
+            ("the session goes on", not rows[1][2] and ".claude/worktrees/probe" in rows[1][1]),
+            ("a subshell goes through the plugin", "would lock it" not in rows[2][1]),
+            ("a `cd` inside the worktree goes through", not rows[3][2]),
+            ("a `cd` out of the repository goes through", "would lock it" not in rows[4][1])]
+    finally:
+        project.remove()
+
+
+def recovery(claude, start):
+    """a session locked all the same is told how to unlock itself, and that works"""
+    project = Installed(claude, additional=True, seen_by_hooks=False)
+    path = os.path.join(project.root, ".claude", "worktrees", "probe")
+    back = [("EnterWorktree", {"path": path}), bash("echo first; pwd"), ("ExitWorktree", {"action": "keep"}),
+            ("EnterWorktree", {"path": path}), bash("echo second; pwd")]
+    try:
+        before = ENTER if start == "tool" else ENTER[:1]
+        rows = project.play(before + [bash("cd %s && pwd" % project.root), bash("pwd")] + back,
+                            [] if start == "tool" else ["--worktree", "probe"])
+        locked, rest = rows[len(before) + 1], rows[len(before) + 2:]
+        return rows, [
+            ("the session is locked", locked[2]),
+            ("the way out is given, with the path", "EnterWorktree" in locked[1] and path in locked[1]),
+            ("EnterWorktree alone unlocks it", not rest[1][2]),
+            ("ExitWorktree and EnterWorktree unlock it", not rest[4][2] and path in rest[4][1])]
+    finally:
+        project.remove()
+
+
+def killed_session(project, folder=None):
+    """What a session killed in the middle of a command leaves in the project, made to look a minute old."""
+    api = FakeApi([bash("echo x > started; sleep 41.%d" % os.getpid())])
+    process = project.start(project.claude, api, *([["--worktree", folder]] if folder else []))
+    root = os.path.join(project.root, ".claude", "worktrees", folder) if folder else project.root
+    for _ in range(600):
+        if os.path.exists(os.path.join(root, "started")) or process.poll() is not None:
+            break
+        time.sleep(0.05)
+    time.sleep(0.5)
+    process.send_signal(signal.SIGKILL)
+    process.communicate()
+    api.close()
+    subprocess.run(["pkill", "-f", "sleep 41.%d" % os.getpid()])
+    time.sleep(1)
+    left = placeholders(project)
+    for path in left:
+        os.utime(path, (time.time() - 60,) * 2)
+    return left
+
+
+def placeholders(project):
+    found = []
+    for folder, _, files in os.walk(project.root):
+        found += [os.path.join(folder, name) for name in files
+                  if leftovers.is_placeholder(os.path.join(folder, name), time.time() + 60)]
+    return sorted(found)
+
+
+def cleanup(claude):
+    """Linux: the next session removes what a killed one left, in the project and in a worktree"""
+    project = Installed(claude)
+    try:
+        left = killed_session(project)
+        api, output = project.session(claude, [bash("echo a")])
+        after = placeholders(project)
+        rows = [("killed session", "\n".join(left), False), ("next session", output[:3000], False),
+                ("still there", "\n".join(after), False)]
+        checks = [("the killed session left files behind", len(left) > 3),
+                  ("the next session removed all of them", not after),
+                  ("and said so", "papercuts: removed" in output)]
+        left = killed_session(project, "probe")
+        project.session(claude, [bash("echo a")], ["--worktree", "probe"])
+        after = placeholders(project)
+        rows += [("killed worktree session", "\n".join(left), False), ("still there", "\n".join(after), False)]
+        return rows, checks + [("a killed worktree session left files behind", len(left) > 3),
+                               ("the next one in that worktree removed all of them", not after)]
+    finally:
+        project.remove()
+
+
+def live(claude):
+    """Linux: a cleanup that never stops takes nothing from the sandboxes that are running
+
+    It can still make a call fail to start: another session's sandbox has found an old leftover and not mounted it yet.
+    That is counted and not checked, because in use the cleanup runs once, when a session starts."""
+    project = Installed(claude, {"leftover_cleanup": "false"})
+    running, removed, rounds = True, [], 0
+    guarded = os.path.join(project.root, ".claude", "settings.json")
+    ended = os.path.join(project.root, "ended")
+
+    def loop():
+        nonlocal rounds
+        while running:
+            removed.extend((path, time.time()) for path in leftovers.clean([project.root]))
+            rounds += 1
+
+    # it tries to write when the file is older than MINIMUM_AGE: only the look at the mounts protects it by then
+    write = ("sleep %d; rm -f .claude/settings.json; echo broken > .claude/settings.json; echo wrote=$?; "
+             "date +%%s.%%N > ended" % (leftovers.MINIMUM_AGE + 3))
+    cleaner = threading.Thread(target=loop)
+    try:
+        cleaner.start()
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            long = pool.submit(project.play, [bash(write)])
+            # these go on after the long one: its files are then old, unmounted, and about to be used again
+            short = [pool.submit(project.play, [bash("sleep 0.5; echo %d" % i) for i in range(36)]) for _ in range(2)]
+            rows, others = long.result(), [row for one in short for row in one.result()]
+        with open(ended) as handle:
+            end = float(handle.read())
+        broken, early = [row for row in others if row[2]], [path for path, when in removed if when < end]
+        times = ["%s %+.3f s" % (os.path.relpath(path, project.root), when - end) for path, when in removed]
+        return rows + broken[:5] + [("removed", "%d rounds: %s" % (rounds, ", ".join(times)), False)], [
+            ("a protected file stays protected", "wrote=1" in rows[0][1] and not os.path.exists(guarded)),
+            ("nothing was removed while its sandbox was running (%d removed after)" % len(removed), not early),
+            ("%d of %d calls of the other sessions failed to start (not a check)" % (len(broken), len(others)), True)]
+    finally:
+        running = False
+        cleaner.join()
+        project.remove()
+
+
+CASES = {"explain": explain, "refuse": refuse, "off": off, "guard": guard,
+         "recovery-tool": lambda claude: recovery(claude, "tool"),
+         "recovery-flag": lambda claude: recovery(claude, "flag")}
+if sys.platform.startswith("linux"):
+    CASES.update(cleanup=cleanup, live=live)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--claude", default="claude")
+    parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--show", action="store_true", help="print what the model got back from each call")
+    parser.add_argument("cases", nargs="*", metavar="case", help="one of: " + ", ".join(CASES))
+    options = parser.parse_args()
+    claude, failed = shutil.which(options.claude), 0
+    with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
+        names = options.cases or list(CASES)
+        for name, (rows, checks) in zip(names, pool.map(lambda name: CASES[name](claude), names)):
+            print("== " + name)
+            for what, passed in checks:
+                failed += not passed
+                print("   %s %s" % ("ok    " if passed else "FAILED", what))
+            if options.show or not all(passed for _, passed in checks):
+                for command, text, error in rows:
+                    text = re.sub(r"<system-reminder>(?:(?!hook additional context).)*?</system-reminder>\s*", "", text, flags=re.S)
+                    print("   > %s%s" % (command, "  (error)" if error else ""))
+                    print("     | " + text.strip()[:900].replace("\n", "\n     | "))
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

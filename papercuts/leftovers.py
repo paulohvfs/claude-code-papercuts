@@ -7,6 +7,11 @@ behind, and later sessions keep them. They clutter `git status`, `.git/config.lo
 
 A file is removed only when all of this holds: a known name, empty, mode 0444, owned by this user, older than
 MINIMUM_AGE, not tracked by git, and not mounted in any sandbox that is still running.
+
+One gap is left. A sandbox that another session is starting right now may have found an old leftover and not mounted it
+yet; if the file goes away in between, that one call fails with "bwrap: Can't get type of source". With the cleanup
+running in a loop it was 1 call in 72 (measure/plugin.py live). It runs once per session start, and only acts when there
+are leftovers.
 """
 import os
 import stat
