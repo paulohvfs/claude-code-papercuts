@@ -1,4 +1,8 @@
-# claude-code-papercuts
+<p align="center">
+  <img src=".claude-plugin/icon.png" alt="A page with a terminal prompt, a cut, and a bandage over it" width="140" />
+</p>
+
+<h1 align="center">claude-code-papercuts</h1>
 
 A Claude Code plugin with hooks for three small failures. None of them says what really happened, so Claude goes after
 the wrong cause: it restarts a Docker that was running, or debugs a TLS error that was the sandbox.

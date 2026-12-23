@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Papercuts: a page with a terminal prompt, a cut, and a bandage over it</title>
+  <defs>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="16" result="blur"/>
+      <feComponentTransfer in="blur" result="soft"><feFuncA type="linear" slope="0.55"/></feComponentTransfer>
+      <feMerge><feMergeNode in="soft"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect width="1024" height="1024" fill="#0d1117"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <g filter="url(#glow)" stroke="#2dd4bf" stroke-width="26">
+      <path d="M 310 172 H 606 L 752 318 V 812 a 40 40 0 0 1 -40 40 H 310 a 40 40 0 0 1 -40 -40 V 212 a 40 40 0 0 1 40 -40 Z"/>
+      <path d="M 606 172 V 278 a 40 40 0 0 0 40 40 H 752"/>
+    </g>
+    <g filter="url(#glow)" stroke="#38bdf8" stroke-width="30">
+      <path d="M 366 306 L 436 368 L 366 430"/>
+      <path d="M 480 430 H 566"/>
+    </g>
+    <g transform="translate(600 644) rotate(-32)">
+      <path d="M 0 -150 L 0 162" stroke="#e6edf3" stroke-width="14"/>
+      <g filter="url(#glow)">
+        <rect x="-262" y="-84" width="524" height="168" rx="84" fill="#0d1117" stroke="#fb923c" stroke-width="26"/>
+      </g>
+      <path d="M -84 -78 V 78 M 84 -78 V 78" stroke="#fb923c" stroke-width="16"/>
+      <g fill="#fb923c" stroke="none">
+        <circle cx="-30" cy="-30" r="13"/><circle cx="30" cy="-30" r="13"/>
+        <circle cx="-30" cy="30" r="13"/><circle cx="30" cy="30" r="13"/>
+      </g>
+    </g>
+  </g>
+</svg>
